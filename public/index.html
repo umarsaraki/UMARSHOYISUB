@@ -7148,7 +7148,7 @@ window.UMSound = (function () {
   const call = (b) => invokeFn('admin-providers', { body: b || {} });
   const save = (values) => adminCall({ action: 'save_settings', values });
   let S = null, busy = false;
-  const SERV = [['data', 'Data (incl. Awoof)'], ['cable', 'Cable TV'], ['electricity', 'Electricity'], ['exam', 'Exam PIN']], VPOK = ['cable', 'electricity'];
+  const SERV = [['data', 'Data (incl. Awoof)'], ['cable', 'Cable TV'], ['electricity', 'Electricity'], ['exam', 'Exam PIN'], ['airtime', 'Airtime']], VPOK = ['cable', 'electricity', 'airtime'], EAOK = ['data', 'cable', 'electricity', 'exam'];
   const PNAME = { mtn_cg: 'MTN Corporate Gifting', mtn_awoof: 'MTN Awoof', mtn_sme: 'MTN SME', mtn_gifting: 'MTN Gifting', glo_cg: 'Glo Corporate Gifting', glo_awoof: 'Glo Awoof', glo_gifting: 'Glo Gifting', airtel_cg: 'Airtel Corporate Gifting', airtel_awoof: 'Airtel Awoof', airtel_gifting: 'Airtel Gifting', '9mobile_sme': '9mobile SME', '9mobile_gifting': '9mobile Gifting', dstv: 'DStv', gotv: 'GOtv', startimes: 'Startimes', waec: 'WAEC', neco: 'NECO', nabteb: 'NABTEB', nbais: 'NBAIS' };
   function inject() {
     const tabs = $('adminTabs'), panel = $('page-admin-panel'); if (!tabs || !panel || $('atab-prov')) return;
@@ -7177,9 +7177,9 @@ window.UMSound = (function () {
     h += '<div class="mg-card"><div class="mg-h">Which provider sells what</div>';
     for (const [k, nm] of SERV) {
       const cur = S.routes[k], rdy = S.ready[k];
-      h += `<div style="display:flex;align-items:center;gap:8px;padding:8px 0;border-top:1px solid var(--line);"><div style="flex:1;min-width:0;"><b>${nm}</b><div style="font-size:11px;color:${rdy ? '#0a8f4e' : '#c2410c'}">${rdy ? 'Available' : 'Not available (provider off / no key / no plans)'}</div></div><select id="pr-${k}" style="padding:8px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--text);">${opt('legitdataway', cur, 'Legitdataway')}${opt('easyaccess', cur, 'EasyAccess')}${VPOK.includes(k) ? opt('vendpower', cur, 'VendPower') : ''}</select></div>`;
+      h += `<div style="display:flex;align-items:center;gap:8px;padding:8px 0;border-top:1px solid var(--line);"><div style="flex:1;min-width:0;"><b>${nm}</b><div style="font-size:11px;color:${rdy ? '#0a8f4e' : '#c2410c'}">${rdy ? 'Available' : 'Not available (provider off / no key / no plans)'}</div></div><select id="pr-${k}" style="padding:8px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--text);">${opt('legitdataway', cur, 'Legitdataway')}${EAOK.includes(k) ? opt('easyaccess', cur, 'EasyAccess') : ''}${VPOK.includes(k) ? opt('vendpower', cur, 'VendPower') : ''}</select></div>`;
     }
-    h += `<div style="display:flex;align-items:center;gap:8px;padding:8px 0;border-top:1px solid var(--line);"><div style="flex:1"><b>Airtime, Data Card, Recharge Card, Bulk SMS</b><div style="font-size:11px;color:var(--sub)">Always Legitdataway for now</div></div><span style="font-size:12px;font-weight:700;">Legitdataway 🔒</span></div>`;
+    h += `<div style="display:flex;align-items:center;gap:8px;padding:8px 0;border-top:1px solid var(--line);"><div style="flex:1"><b>Data Card, Recharge Card, Bulk SMS</b><div style="font-size:11px;color:var(--sub)">Always Legitdataway for now</div></div><span style="font-size:12px;font-weight:700;">Legitdataway 🔒</span></div>`;
     h += '<button class="btn-primary" id="prSaveRoutes" style="margin-top:10px;width:100%;">Save routing</button></div>';
     h += `<div class="mg-card"><div style="display:flex;align-items:center;gap:10px;"><div style="flex:1"><div class="mg-h" style="margin:0">Legitdataway</div><div class="mg-s">${L.token_set ? 'Key is saved (Settings → Keys)' : 'No key yet. Add it in Settings → Keys.'}</div></div>${sw('prLgOn', L.enabled)}</div></div>`;
     h += `<div class="mg-card"><div style="display:flex;align-items:center;gap:10px;"><div style="flex:1"><div class="mg-h" style="margin:0">EasyAccess</div><div class="mg-s">Data, Awoof, Cable, Electricity, Exam PIN</div></div>${sw('prEaOn', A.enabled)}</div>
@@ -7212,6 +7212,12 @@ window.UMSound = (function () {
       <div style="display:flex;gap:8px;margin-top:10px;"><button class="btn-primary" id="prWdSave" style="flex:1;">Save</button><button class="btn-ghost" id="prWdTest" style="flex:1;">Check PayVessel balance</button></div>
       <div id="prWdMsg" style="font-size:12px;margin-top:8px;color:var(--sub);"></div>
       <div style="margin-top:10px;font-size:11.5px;color:var(--sub);line-height:1.6;">PayVessel pays from <b>your PayVessel wallet balance</b>, so keep money in it. Flutterwave pays from your Flutterwave balance and needs its server address whitelisted. Changing this only affects NEW withdrawals; old ones finish with the provider they started with. Fees by amount are set in <b>Settings → Withdrawals</b>.</div></div>`;
+    const TGS = S.telegram || {};
+    h += `<div class="mg-card"><div class="mg-h">Telegram bot</div><div class="mg-s">Customers can use the whole app inside Telegram. ${TGS.token_set ? '<b style="color:#0a8f4e">Token saved</b>' : '<b style="color:#c2410c">No token yet</b>'}</div>
+      <input id="prTgTok" type="password" autocomplete="off" placeholder="${TGS.token_set ? 'Token saved. Paste a new one to replace it' : 'Paste the bot token from BotFather'}" style="width:100%;margin-top:10px;padding:10px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--text);">
+      <div style="display:flex;gap:8px;margin-top:10px;"><button class="btn-primary" id="prTgSave" style="flex:1;">Save token</button><button class="btn-ghost" id="prTgConnect" style="flex:1;">Connect bot</button><button class="btn-ghost" id="prTgCheck" style="flex:1;">Check</button></div>
+      <div id="prTgMsg" style="font-size:12px;margin-top:8px;color:var(--sub);"></div>
+      <div style="margin-top:10px;font-size:11.5px;color:var(--sub);line-height:1.6;">1) Create the bot in Telegram with @BotFather and copy its token. 2) Paste it here and tap <b>Save token</b>. 3) Tap <b>Connect bot</b>. After that, customers open your bot and tap Start.</div></div>`;
     box.innerHTML = h;
     const msg = (t, bad) => { const m = $('prMsg'); m.style.color = bad ? '#c2410c' : '#0a8f4e'; m.textContent = t; };
     const run = async (fn) => { if (busy) return; busy = true; try { await fn(); } finally { busy = false; } };
@@ -7231,6 +7237,11 @@ window.UMSound = (function () {
     const wmsg = (t, bad) => { const m = $('prWdMsg'); if (m) { m.style.color = bad ? '#c2410c' : '#0a8f4e'; m.textContent = t; } };
     $('prWdSave').onclick = () => run(async () => { const v = $('prWdProv').value; if (v === 'payvessel' && !WD.pv_ready) return wmsg('Save the PayVessel API key and secret first (Settings → PayVessel).', true); const r = await save({ withdraw_provider: v }); if (r.errMsg) return wmsg(r.errMsg, true); showToast('Saved'); load(); });
     $('prWdTest').onclick = () => run(async () => { wmsg('Checking…'); const r = await call({ action: 'wd_pv_test' }); if (r.errMsg) return wmsg(r.errMsg, true); wmsg('Connected (' + (r.data.live ? 'live' : 'sandbox') + '). PayVessel wallet: ₦' + Number(r.data.balance).toLocaleString()); });
+    const tmsg = (t, bad) => { const m = $('prTgMsg'); if (m) { m.style.color = bad ? '#c2410c' : '#0a8f4e'; m.textContent = t; } };
+    const tgShow = (r) => tmsg('Bot ' + r.data.bot + ' · ' + (r.data.webhook ? 'connected' : 'NOT connected yet') + ' · ' + r.data.linked + ' linked chat(s)' + (r.data.pending ? ' · ' + r.data.pending + ' waiting' : '') + (r.data.last_error ? ' · last error: ' + r.data.last_error : ''), !r.data.webhook || !!r.data.last_error);
+    $('prTgSave').onclick = () => run(async () => { const t = $('prTgTok').value.trim(); if (!t) return tmsg('Paste the token first.', true); const r = await save({ telegram_bot_token: t }); if (r.errMsg) return tmsg(r.errMsg, true); $('prTgTok').value = ''; tmsg('Token saved. Now tap Connect bot.'); });
+    $('prTgConnect').onclick = () => run(async () => { tmsg('Connecting…'); const r = await call({ action: 'tg_setup' }); if (r.errMsg) return tmsg(r.errMsg, true); tgShow(r); });
+    $('prTgCheck').onclick = () => run(async () => { tmsg('Checking…'); const r = await call({ action: 'tg_status' }); if (r.errMsg) return tmsg(r.errMsg, true); tgShow(r); });
     $('prCopy').onclick = () => { try { navigator.clipboard.writeText(A.webhook); showToast('Copied'); } catch (e) { showToast('Select and copy it manually'); } };
   }
 })();

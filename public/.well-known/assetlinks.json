@@ -1,0 +1,8 @@
+[{
+      "relation": ["delegate_permission/common.handle_all_urls"],
+      "target": {
+        "namespace": "android_app",
+        "package_name": "dev.workers.umarsaraki96.umarshoyisub.twa",
+        "sha256_cert_fingerprints": ["23:F0:C6:E9:01:1A:F0:1D:05:61:F3:A2:26:39:8D:4E:C0:A0:35:6A:F9:F7:4B:6B:B2:09:8A:F7:93:8F:D2:B2"]
+      }
+    }]

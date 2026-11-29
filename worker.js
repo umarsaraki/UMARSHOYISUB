@@ -1,6 +1,7 @@
 // UMARSHOYI-SUB — Cloudflare Worker (D1 database)
 // Auth, wallet, Flutterwave funding (+webhook, virtual account), purchases, OTP,
 // airtime-to-cash withdrawals and admin tools. The VTU provider lives in provider.js.
+import { handleTelegram, tgPush, tgAdmin } from './telegram.js';
 import { vp, vpTxStatus, vpDisco, VP_PRODUCTS, providerFor, providerOn, providerToken, providerReady, discoAvailable, ea, eaQuery, EA_PRODUCTS, EA_OTHER, EA_DISCOS, runProvider, sendSms, convertAirtimeToCash, getDataPlans, getCablePlans, dataRule, dataPriceOf, profitCfg, effDataBundles, effCablePlans, effExamTypes, CABLE_PROVIDERS, verifySmartcard, verifyMeter, checkStatus, clearProviderCaches, priceOf, feeOf, publicCatalog, PROFIT_DEFAULTS } from './provider.js';
 import * as C from './catalog.js';
 
@@ -10,6 +11,10 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS profiles (id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, full_name TEXT, username TEXT UNIQUE, phone TEXT, referral_code TEXT UNIQUE, referral_code_used TEXT, balance_ngn REAL NOT NULL DEFAULT 0, atc_balance REAL NOT NULL DEFAULT 0, is_admin INTEGER NOT NULL DEFAULT 0, is_banned INTEGER NOT NULL DEFAULT 0, transaction_pin_hash TEXT, transaction_pin_salt TEXT, pin_attempts INTEGER NOT NULL DEFAULT 0, pin_locked_until INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
   `CREATE TABLE IF NOT EXISTS transactions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), type TEXT, label TEXT, amount REAL NOT NULL DEFAULT 0, direction TEXT, status TEXT NOT NULL DEFAULT 'pending', provider_ref TEXT, metadata TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
   `CREATE INDEX IF NOT EXISTS idx_tx_user ON transactions(user_id, created_at)`,
+  `CREATE TABLE IF NOT EXISTS tg_links (chat_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, tg_user TEXT, linked_at TEXT DEFAULT CURRENT_TIMESTAMP, last_used INTEGER)`,
+  `CREATE INDEX IF NOT EXISTS idx_tg_user ON tg_links(user_id)`,
+  `CREATE TABLE IF NOT EXISTS tg_state (chat_id TEXT PRIMARY KEY, data TEXT, expires_at INTEGER)`,
+  `CREATE TABLE IF NOT EXISTS tg_seen (update_id INTEGER PRIMARY KEY, at INTEGER)`,
   `CREATE INDEX IF NOT EXISTS idx_tx_ref ON transactions(provider_ref)`,
   `CREATE TABLE IF NOT EXISTS notifications (id TEXT PRIMARY KEY, title TEXT NOT NULL, message TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
   `CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
@@ -1161,6 +1166,7 @@ async function notify(env, userId, title, message, opts = {}) {   // a personal 
     if (['wow', 'ahh', 'hii'].includes(opts.sound)) await pushToUser(env, userId, { title: String(title).slice(0, 80), body: 'Open UMARSHOYI-SUB to see the details.', tag: opts.event_id || 'n', url: '/', kind: opts.sound });
   }
   catch (e) { console.error('notify failed', e); }
+  await tgPush(env, userId, title, message);   // a copy goes to the customer's Telegram when the bot is linked (never throws)
 }
 // Ledger line, only written when the statement before it changed a row. It also keeps the wallet balance right after the movement
 // (read from the profile at that moment) and the balance before it, so Wallet History can show both for new movements.
@@ -1741,12 +1747,13 @@ FUNCTIONS['admin-providers'] = async (x, env, user, req) => {
     const origin = new URL(req.url).origin;
     return json({
       providers: [
-        { id: 'legitdataway', name: 'Legitdataway', token_set: providerToken(env, 'legitdataway'), enabled: providerOn(env, 'legitdataway'), fixed: ['airtime', 'data-card', 'airtime-card', 'bulk-sms'] },
+        { id: 'legitdataway', name: 'Legitdataway', token_set: providerToken(env, 'legitdataway'), enabled: providerOn(env, 'legitdataway'), fixed: ['data-card', 'airtime-card', 'bulk-sms'] },
         { id: 'easyaccess', name: 'EasyAccess', token_set: providerToken(env, 'easyaccess'), enabled: providerOn(env, 'easyaccess'), sandbox: env.EASYACCESS_TEST === '1', webhook: origin + '/api/webhook/easyaccess?k=' + await eaWebhookKey(env), supports: ['data', 'cable', 'electricity', 'exam'] },
         { id: 'vendpower', name: 'VendPower', token_set: providerToken(env, 'vendpower'), enabled: providerOn(env, 'vendpower'), sandbox: String(env.VENDPOWER_API_KEY || '').startsWith('vp_sandbox_'), supports: ['cable', 'electricity', 'airtime-to-cash'] },
       ],
+      telegram: { token_set: !!env.TELEGRAM_BOT_TOKEN },
       withdraw: { provider: wdProvider(env), pv_ready: !!(env.PV_API_KEY && env.PV_API_SECRET), flw_ready: !!env.FLW_SECRET_KEY, pv_live: pvCfg(env).live },
-      routes: Object.fromEntries(['data', 'cable', 'electricity', 'exam'].map((k) => [k, providerFor(env, k)])),
+      routes: Object.fromEntries(['data', 'cable', 'electricity', 'exam', 'airtime'].map((k) => [k, providerFor(env, k)])),
       ready: Object.fromEntries(['data', 'cable', 'electricity', 'exam', 'airtime', 'data-card', 'airtime-card'].map((k) => [k, providerReady(env, k)])),
       ea_plans: Object.fromEntries([...Object.keys(EA_PRODUCTS), ...EA_OTHER, ...VP_PRODUCTS].map((p) => [p, { count: cnt[p] || 0, updated: last[p] || null }])),
       ea_discos: Object.keys(EA_DISCOS),
@@ -1764,6 +1771,12 @@ FUNCTIONS['admin-providers'] = async (x, env, user, req) => {
       if (r.json.status === 'success') return json({ ok: true, balance: Number(r.json.balance) || 0, email: String(r.json.email || '') });
       return fail(r.status === 401 ? 'EasyAccess rejected the token. Check it and save again.' : 'EasyAccess did not accept the request (' + r.status + ').');
     } catch (e) { console.error('ea test', e); return fail('Could not reach EasyAccess. Try again.', 503); }
+  }
+  if (act === 'tg_status' || act === 'tg_setup') {
+    const r = await tgAdmin(env, act === 'tg_setup' ? 'setup' : 'status', new URL(req.url).origin);
+    if (r.error) return fail(r.error);
+    if (act === 'tg_setup') await auditLog(env, user, 'providers', 'tg_setup', null, null);
+    return json(r);
   }
   if (act === 'wd_pv_test') {
     if (!(env.PV_API_KEY && env.PV_API_SECRET)) return fail('Save the PayVessel key and secret first (Settings → PayVessel).');
@@ -4611,6 +4624,7 @@ const SETTINGS = {
   pv_api_secret:        { env: 'PV_API_SECRET',        type: 'secret', group: 'PayVessel', label: 'PayVessel secret key (starts with PVSECRET-)', minLen: 12 },
   legitdataway_token:   { env: 'LEGITDATAWAY_TOKEN',   type: 'secret', group: 'Keys', label: 'Legitdataway API token', minLen: 8 },
   vendpower_api_key:    { env: 'VENDPOWER_API_KEY',    type: 'secret', group: 'Keys', label: 'VendPower API key', minLen: 8 },
+  telegram_bot_token:   { env: 'TELEGRAM_BOT_TOKEN',   type: 'secret', group: 'Keys', label: 'Telegram bot token (from BotFather)', minLen: 20 },
   provider_vendpower_enabled: { env: 'PROVIDER_VENDPOWER_ENABLED', type: 'bool', group: 'Providers', label: 'VendPower switched on', def: '1' },
   vendpower_cable_fee_pct: { env: 'VENDPOWER_CABLE_FEE_PCT', type: 'number', group: 'Providers', label: 'VendPower cable extra charge (%)', def: '1', min: 0, max: 20, hint: 'VendPower takes a little more than the listed cable price (their own example: N15,700 -> N15,857). Edit this once you see your real charge.' },
   a2c_enabled:          { env: 'A2C_ENABLED',          type: 'bool',   group: 'Airtime to Cash', label: 'Airtime to Cash switched on', def: '0', hint: 'Needs the VendPower API key and VendPower switched on.' },
@@ -4625,6 +4639,7 @@ const SETTINGS = {
   provider_data:        { env: 'PROVIDER_DATA',        type: 'text', group: 'Providers', label: 'Data provider', def: '', allowEmpty: true, maxLen: 20, pattern: /^(legitdataway|easyaccess)?$/ },
   provider_cable:       { env: 'PROVIDER_CABLE',       type: 'text', group: 'Providers', label: 'Cable TV provider', def: '', allowEmpty: true, maxLen: 20, pattern: /^(legitdataway|easyaccess|vendpower)?$/ },
   provider_electricity: { env: 'PROVIDER_ELECTRICITY', type: 'text', group: 'Providers', label: 'Electricity provider', def: '', allowEmpty: true, maxLen: 20, pattern: /^(legitdataway|easyaccess|vendpower)?$/ },
+  provider_airtime:     { env: 'PROVIDER_AIRTIME',     type: 'text', group: 'Providers', label: 'Airtime provider', def: '', allowEmpty: true, maxLen: 20, pattern: /^(legitdataway|vendpower)?$/ },
   provider_exam:        { env: 'PROVIDER_EXAM',        type: 'text', group: 'Providers', label: 'Exam PIN provider', def: '', allowEmpty: true, maxLen: 20, pattern: /^(legitdataway|easyaccess)?$/ },
 };
 // Profit per service (customer price = provider cost in catalog.js + this profit). Empty = the default shown in the hint.
@@ -4727,6 +4742,25 @@ FUNCTIONS['set-avatar'] = async (x, env, user) => {   // profile picture: custom
   return json({ ok: true });
 };
 
+/* ----------------------------------------------------------------- TELEGRAM BOT (front end only: calls the same functions as the website) */
+function tgHelpers(env, origin) {
+  const call = async (path, method, bodyObj, headers) => {
+    const init = { method, headers: { 'content-type': 'application/json', ...headers } };
+    if (method !== 'GET') init.body = JSON.stringify(bodyObj || {});
+    const r = await route(new Request(origin + path, init), env);
+    let j = {}; try { j = await r.json(); } catch { /* empty */ }
+    return { status: r.status, j };
+  };
+  return {
+    anon: (path, bodyObj, chat) => call(path, 'POST', bodyObj, { 'cf-connecting-ip': 'tg-' + chat }),
+    api: async (userId, method, path, bodyObj) => {
+      const u = await env.DB.prepare('SELECT id,email FROM users WHERE id=?').bind(userId).first();
+      if (!u) return { status: 401, j: { error: 'Please log in again.' } };
+      return call(path, method, bodyObj, { authorization: 'Bearer ' + await tokenFor({ id: u.id, email: u.email }, env.AUTH_SECRET), 'cf-connecting-ip': 'tg-' + userId });
+    },
+  };
+}
+
 /* ----------------------------------------------------------------- ROUTER */
 async function route(req, env) {
   const url = new URL(req.url), path = url.pathname, method = req.method;
@@ -4743,6 +4777,7 @@ async function route(req, env) {
   if (path === '/api/webhook/payvessel' && method === 'POST') return pvWebhook(req, env);
   if (path === '/api/webhook/legitdataway' && method === 'POST') return lgwWebhook(req, env, url);
   if (path === '/api/webhook/easyaccess' && method === 'POST') return eaWebhook(req, env, url);
+  if (path === '/api/webhook/telegram' && method === 'POST') return handleTelegram(req, env, tgHelpers(env, url.origin));
 
   if (path === '/api/referral/check' && method === 'GET') {   // public: lets the sign-up form say whether a code is valid
     const code = String(url.searchParams.get('code') || '').trim().toUpperCase();

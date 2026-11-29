@@ -115,7 +115,33 @@ export async function tgAdmin(env, act, origin) {
   }
   const wi = await tg(env, 'getWebhookInfo');
   const linked = (await env.DB.prepare('SELECT COUNT(*) n FROM tg_links').first()).n;
-  return { ok: true, bot: '@' + me.result.username, webhook: !!(wi.result && wi.result.url), pending: wi.result ? wi.result.pending_update_count : 0, last_error: wi.result && wi.result.last_error_message ? String(wi.result.last_error_message).slice(0, 120) : '', linked };
+  let channel = '', channel_ok = null;
+  if (String(env.TELEGRAM_CHANNEL || '').trim()) {
+    channel = String(env.TELEGRAM_CHANNEL).trim();
+    const m = await tg(env, 'getChatMember', { chat_id: channel, user_id: me.result.id });
+    channel_ok = !!(m.ok && m.result && ['administrator', 'creator'].includes(m.result.status));
+  }
+  return { ok: true, channel, channel_ok, bot: '@' + me.result.username, webhook: !!(wi.result && wi.result.url), pending: wi.result ? wi.result.pending_update_count : 0, last_error: wi.result && wi.result.last_error_message ? String(wi.result.last_error_message).slice(0, 120) : '', linked };
+}
+
+/* ------------------------------------------------------------------ channel gate (optional): customers must be members of your Telegram channel */
+const joinCache = new Map();
+const channelLink = (env) => { const l = String(env.TELEGRAM_CHANNEL_LINK || '').trim(), ch = String(env.TELEGRAM_CHANNEL || '').trim(); return l || (ch.startsWith('@') ? 'https://t.me/' + ch.slice(1) : ''); };
+async function channelOk(c) {
+  const ch = String(c.env.TELEGRAM_CHANNEL || '').trim();
+  if (!ch) return true;                                          // no channel set: nobody is blocked
+  const hit = joinCache.get(c.chat); if (hit && Date.now() - hit < 300000) return true;   // checked in the last 5 minutes
+  const r = await tg(c.env, 'getChatMember', { chat_id: ch, user_id: Number(c.chat) });
+  const st = r.ok && r.result ? r.result.status : '';
+  const ok = ['member', 'administrator', 'creator'].includes(st) || (st === 'restricted' && r.result.is_member);
+  if (ok) { joinCache.set(c.chat, Date.now()); if (joinCache.size > 5000) joinCache.clear(); return true; }
+  c.cantCheck = !r.ok;                                           // the bot itself is not allowed to look (not an admin of the channel)
+  return false;
+}
+async function joinPrompt(c, again) {
+  const link = channelLink(c.env);
+  const t = c.cantCheck ? '⚠️ We could not check your channel membership right now. Please try again in a moment.' : (again ? '❌ You have not joined yet. Join the channel, then tap the button below.' : '📢 <b>One more step</b>\nPlease join our channel to use the bot. After joining, tap <b>I have joined</b>.');
+  return c.send(t, KB(link ? [{ text: '📢 Join channel', url: link }] : [], [B('✅ I have joined', 'j|chk')]));
 }
 
 /* ------------------------------------------------------------------ not logged in */
@@ -146,6 +172,7 @@ async function guest(c, ev) {
       await c.reset({ ref: st.ref || '' });
       if (!r.j.user) return c.send('❌ ' + esc(r.j.error || 'Login failed.') + '\nTap Login to try again.', KB([B('🔑 Login', 'a|login'), B('📝 Create account', 'a|reg')]));
       await linkChat(c, r.j.user.id, ev.from);
+      if (!(await channelOk(c))) return joinPrompt(c);
       return home(c, '✅ Logged in. Welcome back!');
     }
     case 'r_name': if (t.length < 2) return c.send('Please send your full name.'); await c.set({ step: 'r_phone', reg: { ...st.reg, full_name: t.slice(0, 60) } }); return c.send('Your <b>phone number</b> (e.g. 08012345678)?');
@@ -165,12 +192,16 @@ async function regFinish(c, ev, ref) {
   await c.reset({});
   if (!r.j.user) return c.send('❌ ' + esc(r.j.error || 'Could not create the account.') + '\nTap below to try again.', KB([B('📝 Create account', 'a|reg'), B('🔑 Login', 'a|login')]));
   await linkChat(c, r.j.user.id, ev.from);
+  if (!(await channelOk(c))) return joinPrompt(c);
   return home(c, '🎉 Your account is ready! Fund your wallet and start buying.');
 }
 
 /* ------------------------------------------------------------------ logged in */
 const home = (c, text) => c.send(text || 'What would you like to do?', REPLY_KB);
 async function member(c, ev) {
+  const joined = await channelOk(c), chk = ev.data === 'j|chk';
+  if (!joined) return joinPrompt(c, chk);
+  if (chk) { await c.edit('\u2705 Thank you!'); return home(c, 'You can now use the bot. What would you like to do?'); }
   if (ev.text !== undefined) {
     const t = ev.text.trim(), word = t.split(/[ @]/)[0].toLowerCase();
     const cmd = MENU[t] || SLASH[word];

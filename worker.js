@@ -1752,7 +1752,7 @@ FUNCTIONS['admin-providers'] = async (x, env, user, req) => {
         { id: 'vendpower', name: 'VendPower', token_set: providerToken(env, 'vendpower'), enabled: providerOn(env, 'vendpower'), sandbox: String(env.VENDPOWER_API_KEY || '').startsWith('vp_sandbox_'), supports: ['cable', 'electricity', 'airtime-to-cash'] },
       ],
       telegram: { token_set: !!env.TELEGRAM_BOT_TOKEN, channel: String(env.TELEGRAM_CHANNEL || ''), channel_link: String(env.TELEGRAM_CHANNEL_LINK || '') },
-      withdraw: { provider: wdProvider(env), pv_ready: !!(env.PV_API_KEY && env.PV_API_SECRET), flw_ready: !!env.FLW_SECRET_KEY, pv_live: pvCfg(env).live },
+      withdraw: { provider: wdProvider(env), manual: wdProvider(env) === 'manual', pv_ready: !!(env.PV_API_KEY && env.PV_API_SECRET), flw_ready: !!env.FLW_SECRET_KEY, pv_live: pvCfg(env).live },
       routes: Object.fromEntries(['data', 'cable', 'electricity', 'exam', 'airtime'].map((k) => [k, providerFor(env, k)])),
       ready: Object.fromEntries(['data', 'cable', 'electricity', 'exam', 'airtime', 'data-card', 'airtime-card'].map((k) => [k, providerReady(env, k)])),
       ea_plans: Object.fromEntries([...Object.keys(EA_PRODUCTS), ...EA_OTHER, ...VP_PRODUCTS].map((p) => [p, { count: cnt[p] || 0, updated: last[p] || null }])),
@@ -2647,8 +2647,9 @@ async function wdQuote(env, user, x) {
 /* Bank withdrawals are paid either by Flutterwave (default) or by PayVessel's wallet transfer (chosen in Admin -> Providers).
    PayVessel pays out of YOUR PayVessel wallet balance, so keep it funded. Its bank codes are not the same as Flutterwave's, so the bank is matched by NAME,
    and the account is re-checked with PayVessel before any money is sent. Nothing is sent when the bank or the name does not match. */
-const wdProvider = (env) => (String(env.WITHDRAW_PROVIDER || '') === 'payvessel' ? 'payvessel' : 'flutterwave');
-const wdReady = (env) => (wdProvider(env) === 'payvessel' ? !!(env.PV_API_KEY && env.PV_API_SECRET) : !!env.FLW_SECRET_KEY);
+const wdProvider = (env) => { const v = String(env.WITHDRAW_PROVIDER || ''); return v === 'payvessel' ? 'payvessel' : v === 'manual' ? 'manual' : 'flutterwave'; };
+// 'manual': no provider is called. The request waits as pending; the admin sends the money by hand and then confirms it (Admin -> Withdrawals).
+const wdReady = (env) => (wdProvider(env) === 'manual' ? true : wdProvider(env) === 'payvessel' ? !!(env.PV_API_KEY && env.PV_API_SECRET) : !!env.FLW_SECRET_KEY);
 async function pvWallet(env, method, path, payload) {
   const r = await fetch(pvBase(pvCfg(env)) + '/pms/api/external/request/wallet' + path, { method, headers: { 'api-key': env.PV_API_KEY, 'api-secret': env.PV_API_SECRET, 'content-type': 'application/json' }, body: payload ? JSON.stringify(payload) : undefined });
   const j = await r.json().catch(() => ({}));
@@ -2730,8 +2731,8 @@ FUNCTIONS['withdraw-create'] = async (x, env, user) => {
   if (!bank) return fail('Choose one of your saved bank accounts.');
   if (!wdReady(env)) return fail('Withdrawals are not available yet.', 503);
   const pinErr = await verifyPin(env, user.id, x.pin); if (pinErr) return fail(pinErr);
-  const viaPv = wdProvider(env) === 'payvessel';
-  const id = uid(), reference = (viaPv ? 'UMSP-' : 'UMSW-') + id, col = WALLET_COL[q.wallet];
+  const viaPv = wdProvider(env) === 'payvessel', viaManual = wdProvider(env) === 'manual';
+  const id = uid(), reference = (viaPv ? 'UMSP-' : viaManual ? 'UMSM-' : 'UMSW-') + id, col = WALLET_COL[q.wallet];
   // One atomic step: take the money out of the wallet, create the withdrawal, the history line and the ledger line.
   // The wallet check inside the UPDATE stops two quick taps from withdrawing the same money twice.
   const b = await env.DB.batch([
@@ -2742,6 +2743,10 @@ FUNCTIONS['withdraw-create'] = async (x, env, user) => {
   ]);
   if (b[0].meta.changes !== 1) return fail('Your balance changed. Please check it and try again.');
   await notify(env, user.id, 'Withdrawal submitted', `Your withdrawal of \u20a6${q.amount.toLocaleString()} is being processed.`, { sound: 'none', category: 'withdrawal_update' });
+  if (viaManual) {   // nothing is sent to any provider: tell the admins, the customer waits for a few minutes
+    try { for (const a of (await env.DB.prepare('SELECT id FROM profiles WHERE is_admin=1 AND COALESCE(is_banned,0)=0 LIMIT 20').all()).results) await notify(env, a.id, 'New withdrawal to pay', `\u20a6${Number(q.net).toLocaleString()} to ${bank.bank_name}. Open Admin \u2192 Withdrawals to send it and confirm.`, { category: 'withdrawal_update', pref: 'security', sound: 'hii', priority: 'high', event_id: 'wdnew:' + id + ':' + a.id }); } catch (e) { console.error('wd admin notify', e); }
+    return json({ data: { id, status: 'pending', message: 'Your withdrawal request was received. Please wait a few minutes while it is sent to your bank.' } });
+  }
   if (viaPv) return pvWithdraw(env, id, reference, q, bank);
   let t;
   try { t = await flw(env, 'POST', '/transfers', { account_bank: bank.bank_code, account_number: bank.account_number, amount: q.net, currency: 'NGN', reference, narration: (env.APP_NAME || 'Withdrawal').slice(0, 40), debit_currency: 'NGN' }); }
@@ -3637,13 +3642,15 @@ FUNCTIONS['admin-manage-users'] = async (x, env, user) => {
     }
     case 'list_withdrawals': {
       const f = { attention: "w.status IN ('pending','processing')", all: '1=1' }[x.filter] || '1=1';
-      const rows = (await db.prepare(`SELECT w.id,w.wallet,w.amount,w.fee,w.net,w.bank_name,w.account_number,w.account_name,w.status,w.error,w.created_at,p.username FROM withdrawals w JOIN profiles p ON p.id=w.user_id WHERE ${f} ORDER BY w.created_at DESC LIMIT ? OFFSET ?`).bind(PAGE, page(x.offset)).all()).results;
-      const total = (await db.prepare(`SELECT COUNT(*) n FROM withdrawals w WHERE ${f}`).first()).n;
-      return json({ items: rows.map((r) => ({ ...r, account_number: maskAcct(r.account_number) })), total, page_size: PAGE });
+      const f2 = { attention: "w.status IN ('pending','processing')", done: "w.status='successful'", all: '1=1' }[x.filter] || '1=1';
+      const rows = (await db.prepare(`SELECT w.id,w.wallet,w.amount,w.fee,w.net,w.bank_name,w.account_number,w.account_name,w.status,w.error,w.reference,w.created_at,w.updated_at,p.username,p.phone FROM withdrawals w JOIN profiles p ON p.id=w.user_id WHERE ${f2} ORDER BY CASE WHEN w.status IN ('pending','processing') THEN 0 ELSE 1 END, w.created_at ${x.filter === 'attention' ? 'ASC' : 'DESC'} LIMIT ? OFFSET ?`).bind(PAGE, page(x.offset)).all()).results;
+      const total = (await db.prepare(`SELECT COUNT(*) n FROM withdrawals w WHERE ${f2}`).first()).n;
+      // the admin needs the full account number to send the money; finished ones stay masked
+      return json({ items: rows.map((r) => ({ ...r, manual: String(r.reference || '').startsWith('UMSM-'), account_number: ['pending', 'processing'].includes(r.status) ? r.account_number : maskAcct(r.account_number) })), total, page_size: PAGE });
     }
     case 'resolve_withdrawal': { // a withdrawal stuck on pending/processing: check Flutterwave first, then settle it here
       const id = String(x.id || '');
-      if (x.resolution === 'reverse') { const ok = await reverseWithdrawal(env, id, 'Reversed by admin'); if (!ok) return fail('This withdrawal is no longer pending.', 404); await log('reverse_withdrawal', null, id).run(); return json({ ok: true }); }
+      if (x.resolution === 'reverse') { const ok = await reverseWithdrawal(env, id, String(x.reason || 'Reversed by admin').slice(0, 150)); if (!ok) return fail('This withdrawal is no longer pending.', 404); await log('reverse_withdrawal', null, id).run(); return json({ ok: true }); }
       if (x.resolution !== 'success') return fail('Unknown resolution.');
       const wd = await db.prepare('SELECT user_id,net FROM withdrawals WHERE id=?').bind(id).first();
       const c = await db.prepare("UPDATE withdrawals SET status='successful', updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('pending','processing')").bind(id).run();
@@ -4600,7 +4607,7 @@ const SETTINGS = {
   withdraw_fee_ex_pct:  { env: 'WITHDRAW_FEE_EX_PCT',  type: 'number', group: 'Withdrawals', label: 'Exchange withdrawal: percent of the amount (%)', def: '', min: 0, max: 50, allowEmpty: true, hint: 'Added to the fixed fee. Empty = 0' },
   withdraw_tiers_atc:   { env: 'WITHDRAW_TIERS_ATC',   tiers: true, type: 'text', group: 'Withdrawals', label: 'Airtime-to-Cash withdrawal fee by amount', def: '', allowEmpty: true, maxLen: 300, pattern: /^\s*\d+-\d*:\d+(\.\d+)?(\s*,\s*\d+-\d*:\d+(\.\d+)?)*\s*$|^$/, hint: 'Format from-to:fee, separated by commas. Example: 100-4999:50,5000-19999:100,20000-:150 means ₦50 for ₦100 to ₦4,999, ₦100 for ₦5,000 to ₦19,999, ₦150 for ₦20,000 and above. Leave the "to" empty for no upper limit. An amount that matches no range uses the fixed fee + percent above. Empty = not used.' },
   withdraw_tiers_ex:    { env: 'WITHDRAW_TIERS_EX',    tiers: true, type: 'text', group: 'Withdrawals', label: 'Exchange withdrawal fee by amount', def: '', allowEmpty: true, maxLen: 300, pattern: /^\s*\d+-\d*:\d+(\.\d+)?(\s*,\s*\d+-\d*:\d+(\.\d+)?)*\s*$|^$/, hint: 'Same format as above, for the Exchange wallet. Empty = not used.' },
-  withdraw_provider:    { env: 'WITHDRAW_PROVIDER',    type: 'text', group: 'Withdrawals', label: 'Pay withdrawals with', def: 'flutterwave', allowEmpty: true, maxLen: 20, pattern: /^(flutterwave|payvessel)?$/, hint: 'flutterwave or payvessel. Easier to change in Admin → Providers.' },
+  withdraw_provider:    { env: 'WITHDRAW_PROVIDER',    type: 'text', group: 'Withdrawals', label: 'Pay withdrawals with', def: 'flutterwave', allowEmpty: true, maxLen: 20, pattern: /^(flutterwave|payvessel|manual)?$/, hint: 'flutterwave, payvessel or manual. Easier to change in Admin → Providers.' },
   withdraw_min_amount:  { env: 'WITHDRAW_MIN_AMOUNT',  type: 'number', group: 'Withdrawals', label: 'Minimum withdrawal (naira)', def: '1000', min: 100, max: 10000000, hint: 'Default 1000' },
   app_url:              { env: 'APP_URL',              type: 'url',    group: 'App', label: 'Website address used in referral links', def: '', allowEmpty: true, hint: 'For example https://umarshoyi.com. Empty = this website' },
   service_notice_on:    { env: 'SERVICE_NOTICE_ON',    type: 'bool',   group: 'App', label: 'Show the "Service Update" card on Home', def: '1' },

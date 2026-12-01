@@ -20,6 +20,8 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
   `CREATE TABLE IF NOT EXISTS payment_events (id TEXT PRIMARY KEY, provider TEXT NOT NULL, event_id TEXT UNIQUE, tx_ref TEXT, amount REAL, currency TEXT, status TEXT, payload TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
   `CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
+  `CREATE TABLE IF NOT EXISTS themes (id TEXT PRIMARY KEY, name TEXT NOT NULL, preset TEXT, enabled INTEGER NOT NULL DEFAULT 1, start_date TEXT NOT NULL, end_date TEXT NOT NULL, greeting TEXT, greeting_ha TEXT, banner_title TEXT, banner_text TEXT, banner_btn TEXT, banner_link TEXT, banner_img TEXT, effect TEXT NOT NULL DEFAULT 'none', ornament TEXT NOT NULL DEFAULT 'none', avatar_deco TEXT NOT NULL DEFAULT 'none', accent TEXT NOT NULL DEFAULT '#1d4ed8', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
+  `CREATE TABLE IF NOT EXISTS theme_files (key TEXT PRIMARY KEY, mime TEXT NOT NULL, b64 TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
   `CREATE TABLE IF NOT EXISTS virtual_accounts (user_id TEXT PRIMARY KEY REFERENCES users(id), account_number TEXT, bank_name TEXT, account_name TEXT, tx_ref TEXT UNIQUE, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
   `CREATE TABLE IF NOT EXISTS otps (user_id TEXT NOT NULL, phone TEXT NOT NULL, code_hash TEXT NOT NULL, expires_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, verified_until INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, PRIMARY KEY (user_id, phone))`,
   `CREATE TABLE IF NOT EXISTS remittances (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), tx_ref TEXT NOT NULL UNIQUE, currency TEXT NOT NULL, source_amount REAL NOT NULL, rate REAL NOT NULL, fee_percent REAL NOT NULL, fee_amount REAL NOT NULL, receive_ngn REAL NOT NULL, bank_code TEXT NOT NULL, bank_name TEXT, account_number TEXT NOT NULL, account_name TEXT, status TEXT NOT NULL DEFAULT 'awaiting_payment', flw_tx_id TEXT, payout_ref TEXT, payout_attempts INTEGER NOT NULL DEFAULT 0, error TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
@@ -4771,6 +4773,76 @@ function tgHelpers(env, origin) {
 }
 
 /* ----------------------------------------------------------------- ROUTER */
+
+/* ===================== SEASONAL THEMES (Christmas, New Year, Ramadan, Sallah...) =====================
+   The admin builds "seasons" with a date range. While today (Nigeria time) is inside a season that is switched on, the login
+   screen and the home screen show its greeting, decoration, falling effect and banner. Nothing here touches money screens. */
+const TH_EFFECTS = ['none', 'snow', 'stars', 'confetti'], TH_ORN = ['none', 'lights', 'moons', 'bunting', 'sparkles'], TH_DECO = ['none', 'santa', 'crescent', 'party'];
+const thToday = () => new Date(Date.now() + 3600e3).toISOString().slice(0, 10);   // the date in Nigeria (UTC+1)
+const thSniff = (b) => (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff ? 'image/jpeg' : b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47 ? 'image/png' : b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50 ? 'image/webp' : null);
+let thCache = { at: 0, t: undefined };
+const thView = (r) => ({ id: r.id, name: r.name, greeting: r.greeting || '', greeting_ha: r.greeting_ha || '', banner_title: r.banner_title || '', banner_text: r.banner_text || '', banner_btn: r.banner_btn || '', banner_link: r.banner_link || '', banner_img: r.banner_img ? '/api/theme/img/' + r.banner_img : '', effect: r.effect, ornament: r.ornament, avatar_deco: r.avatar_deco, accent: r.accent, start: r.start_date, end: r.end_date });
+async function themeActive(env) {
+  if (thCache.t !== undefined && Date.now() - thCache.at < 60000) return thCache.t;
+  const d = thToday();
+  const r = await env.DB.prepare('SELECT * FROM themes WHERE enabled=1 AND start_date<=? AND end_date>=? ORDER BY start_date DESC, created_at DESC LIMIT 1').bind(d, d).first();
+  thCache = { at: Date.now(), t: r ? thView(r) : null };
+  return thCache.t;
+}
+async function themePublic(env) {   // public: must never break the login screen
+  try { return json({ theme: await themeActive(env) }, 200, { 'cache-control': 'public, max-age=120' }); } catch (e) { console.error('theme', e); return json({ theme: null }); }
+}
+async function themeImg(env, key) {
+  const r = /^[0-9a-f-]{36}$/.test(key) ? await env.DB.prepare('SELECT mime,b64 FROM theme_files WHERE key=?').bind(key).first() : null;
+  if (!r) return new Response('Not found', { status: 404 });
+  return new Response(unb64(r.b64), { headers: { 'content-type': r.mime, 'cache-control': 'public, max-age=86400', 'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'none'" } });
+}
+FUNCTIONS['admin-themes'] = async (x, env, user) => {
+  if (!user.is_admin) return fail('Admin permission required.', 403);
+  const a = String(x.action || ''), today = thToday(), log = (act, id, d) => env.DB.prepare('INSERT INTO admin_log(id,admin_id,action,target_id,detail) VALUES(?,?,?,?,?)').bind(uid(), user.id, act, id || null, d ? String(d).slice(0, 200) : null);
+  if (a === 'list') {
+    const rows = (await env.DB.prepare('SELECT * FROM themes ORDER BY start_date DESC, created_at DESC LIMIT 60').all()).results;
+    const live = await themeActive(env);
+    return json({ today, live_id: live ? live.id : null, items: rows.map((r) => ({ ...r, enabled: !!r.enabled, banner_img_url: r.banner_img ? '/api/theme/img/' + r.banner_img : '', state: !r.enabled ? 'off' : r.end_date < today ? 'ended' : r.start_date > today ? 'scheduled' : 'live' })) });
+  }
+  if (a === 'upload_image') {
+    const s = String(x.data || '').replace(/^data:[^,]+,/, '');
+    if (!s || !/^[A-Za-z0-9+/]+={0,2}$/.test(s)) return fail('The picture could not be read. Please choose it again.');
+    if (Math.floor(s.length * 3 / 4) > 300 * 1024) return fail('The picture is too large (300 KB at most). Please choose a smaller one.');
+    let bytes; try { bytes = unb64(s); } catch { return fail('The picture could not be read.'); }
+    const mime = thSniff(bytes); if (!mime) return fail('Only JPG, PNG or WEBP pictures are allowed.');
+    const key = uid(); await env.DB.prepare('INSERT INTO theme_files(key,mime,b64) VALUES(?,?,?)').bind(key, mime, s).run();
+    return json({ ok: true, key, url: '/api/theme/img/' + key });
+  }
+  if (a === 'delete') {
+    const r = await env.DB.prepare('SELECT id,banner_img FROM themes WHERE id=?').bind(String(x.id || '')).first(); if (!r) return fail('That season does not exist.', 404);
+    await env.DB.batch([env.DB.prepare('DELETE FROM themes WHERE id=?').bind(r.id), ...(r.banner_img ? [env.DB.prepare('DELETE FROM theme_files WHERE key=? AND NOT EXISTS (SELECT 1 FROM themes WHERE banner_img=?)').bind(r.banner_img, r.banner_img)] : []), log('theme_delete', r.id)]);
+    thCache = { at: 0, t: undefined }; return json({ ok: true });
+  }
+  if (a === 'save') {
+    const t = (v, n) => String(v ?? '').replace(/[\u0000-\u001f<>]/g, ' ').trim().slice(0, n);
+    const name = t(x.name, 40); if (!name) return fail('Give this season a name.');
+    const dt = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v)) && !Number.isNaN(Date.parse(v + 'T00:00:00Z')) ? String(v) : '';
+    const start = dt(x.start_date), end = dt(x.end_date); if (!start || !end) return fail('Choose the first and last day.'); if (end < start) return fail('The last day cannot be before the first day.');
+    const link = t(x.banner_link, 300); if (link && !/^https:\/\/[^\s"'<>]{4,290}$/.test(link)) return fail('The button link must start with https://');
+    const effect = String(x.effect || 'none'), ornament = String(x.ornament || 'none'), deco = String(x.avatar_deco || 'none'), accent = String(x.accent || '#1d4ed8');
+    if (!TH_EFFECTS.includes(effect) || !TH_ORN.includes(ornament) || !TH_DECO.includes(deco)) return fail('Unknown decoration choice.');
+    if (!/^#[0-9a-fA-F]{6}$/.test(accent)) return fail('Choose a valid colour.');
+    const img = String(x.banner_img || ''); if (img && !(/^[0-9a-f-]{36}$/.test(img) && await env.DB.prepare('SELECT 1 FROM theme_files WHERE key=?').bind(img).first())) return fail('The picture was not found. Please upload it again.');
+    const old = x.id ? await env.DB.prepare('SELECT id,banner_img FROM themes WHERE id=?').bind(String(x.id)).first() : null; if (x.id && !old) return fail('That season does not exist.', 404);
+    if (!old && (await env.DB.prepare('SELECT COUNT(*) n FROM themes').first()).n >= 60) return fail('Too many seasons. Delete old ones first.');
+    const id = old ? old.id : uid(), enabled = x.enabled === false || x.enabled === 0 ? 0 : 1;
+    const vals = [name, String(x.preset || '').slice(0, 20), enabled, start, end, t(x.greeting, 50), t(x.greeting_ha, 50), t(x.banner_title, 60), t(x.banner_text, 140), t(x.banner_btn, 20), link, img || null, effect, ornament, deco, accent.toLowerCase()];
+    const batch = [old
+      ? env.DB.prepare("UPDATE themes SET name=?,preset=?,enabled=?,start_date=?,end_date=?,greeting=?,greeting_ha=?,banner_title=?,banner_text=?,banner_btn=?,banner_link=?,banner_img=?,effect=?,ornament=?,avatar_deco=?,accent=?,updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(...vals, id)
+      : env.DB.prepare('INSERT INTO themes(name,preset,enabled,start_date,end_date,greeting,greeting_ha,banner_title,banner_text,banner_btn,banner_link,banner_img,effect,ornament,avatar_deco,accent,id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').bind(...vals, id), log('theme_save', id, name)];
+    if (old && old.banner_img && old.banner_img !== img) batch.push(env.DB.prepare('DELETE FROM theme_files WHERE key=? AND NOT EXISTS (SELECT 1 FROM themes WHERE banner_img=?)').bind(old.banner_img, old.banner_img));
+    await env.DB.batch(batch); thCache = { at: 0, t: undefined };
+    return json({ ok: true, id });
+  }
+  return fail('Unknown action.');
+};
+
 async function route(req, env) {
   const url = new URL(req.url), path = url.pathname, method = req.method;
   if (method === 'OPTIONS') return json({ ok: true });
@@ -4781,6 +4853,8 @@ async function route(req, env) {
   if (path.startsWith('/api/challenge/image/') && method === 'GET') return chRoutePublic(req, env, path);   // challenge prize picture (public, cached)
   if (path === '/api/health') return json({ ok: true, service: env.APP_NAME || 'Worker', database: 'connected', auth: String(env.AUTH_SECRET || '').length >= 32, flutterwave: !!env.FLW_SECRET_KEY, legitdataway: !!env.LEGITDATAWAY_TOKEN, webhook: String(env.FLW_WEBHOOK_HASH || '').length >= 16 });
   if (path === '/api/payment/return' && method === 'GET') return paymentReturn(req, env);
+  if (path === '/api/theme' && method === 'GET') return themePublic(env);   // public: the active season (login + home decoration)
+  if (path.startsWith('/api/theme/img/') && method === 'GET') return themeImg(env, path.split('/').pop());
   if (path === '/api/public-config' && method === 'GET') return json({ apk_url: String(env.APK_URL || '') });   // public: the Download-app button on the website
   if (path === '/api/webhook/flutterwave' && method === 'POST') return flutterwaveWebhook(req, env);
   if (path === '/api/webhook/payvessel' && method === 'POST') return pvWebhook(req, env);

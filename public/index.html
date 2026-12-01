@@ -6310,6 +6310,216 @@ window.UMSound = (function () {
 })();
 </script>
 
+<style>
+/* ---- seasonal themes ---- */
+.th-fx,.th-orn{position:absolute; left:0; right:0; pointer-events:none; overflow:hidden;}
+.th-fx{top:0; bottom:0; z-index:1;} .th-orn{top:0; height:44px; z-index:1;}
+.app>.hd>.th-fx,.app>.hd>.th-orn,.ux-hero>.th-fx,.ux-hero>.th-orn{position:absolute; left:0; right:0;} .th-orn svg{width:100%; height:100%; display:block;}
+.th-fx i{position:absolute; top:-14px; display:block; font-style:normal; will-change:transform; animation:thFall linear infinite;}
+@keyframes thFall{0%{transform:translate3d(0,-12px,0) rotate(0)} 100%{transform:translate3d(var(--dx,20px),380px,0) rotate(360deg)}}
+@keyframes thTw{0%,100%{opacity:.15; transform:scale(.6)} 50%{opacity:1; transform:scale(1.1)}}
+.th-fx.snow i{background:#fff; border-radius:50%; opacity:.85;} .th-fx.confetti i{border-radius:2px; opacity:.9;}
+.th-fx.stars i{top:auto; color:#ffe48a; animation:thTw ease-in-out infinite;}
+.th-bulb{animation:thTw 1.8s ease-in-out infinite; transform-box:fill-box; transform-origin:center;}
+@media (prefers-reduced-motion:reduce){.th-fx i,.th-bulb{animation:none !important}}
+.ux-hero .ux-title,.ux-hero .ux-sub,.app>.hd .hd-text{position:relative; z-index:2;} .ux-avatar{position:relative;}
+.th-deco{position:absolute; pointer-events:none; z-index:4; filter:drop-shadow(0 2px 3px rgba(0,0,0,.35));} .th-deco svg{width:100%; height:100%; display:block;}
+.th-banner{margin:12px 14px 0; border-radius:20px; padding:12px 38px 12px 14px; display:flex; align-items:center; gap:12px; color:#fff; position:relative; overflow:hidden; background:linear-gradient(135deg,var(--thc,#1d4ed8),var(--thd,#0b2fb8)); box-shadow:0 8px 20px rgba(0,0,0,.18); z-index:2;}
+.th-banner .tb-img{height:56px; max-width:96px; object-fit:contain; border-radius:10px; flex:none;}
+.th-banner .tb-t{flex:1; min-width:0; display:flex; flex-direction:column; gap:2px;} .th-banner .tb-t b{font-size:14.5px; line-height:1.25;} .th-banner .tb-t span{font-size:12.5px; opacity:.93; line-height:1.35;}
+.th-banner .tb-btn{flex:none; background:#fff; color:#111; text-decoration:none; font-weight:800; font-size:12px; padding:8px 12px; border-radius:999px;}
+.th-banner .tb-x{position:absolute; top:6px; right:8px; width:26px; height:26px; border:none; background:rgba(255,255,255,.2); color:#fff; border-radius:50%; font-size:12px; cursor:pointer;}
+.thf-in,.thf-sel{width:100%; padding:10px; border-radius:10px; border:1px solid var(--line); background:var(--card); color:var(--text); font-size:14px; box-sizing:border-box;}
+.thf-row{display:grid; grid-template-columns:1fr 1fr; gap:10px;} .thf-l{font-size:12px; color:var(--sub); font-weight:600; margin:10px 0 5px; display:block;}
+.th-prevhero{position:relative; overflow:hidden; height:150px; border-radius:16px; background:radial-gradient(120% 100% at 85% 0%,#3d6dff 0%,#1237c9 45%,#081a78 100%); color:#fff;}
+</style>
+<script>
+/* ============ Seasonal themes: login + home decoration, and the Admin "Themes" tab ============ */
+(function () {
+  const $ = (id) => document.getElementById(id), E = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const KEY = 'um_theme_v1', XKEY = 'um_theme_x', today = () => new Date(Date.now() + 3600e3).toISOString().slice(0, 10), rnd = (a, b) => a + Math.random() * (b - a);
+  const calm = () => { try { return matchMedia('(prefers-reduced-motion: reduce)').matches || !!(navigator.connection && navigator.connection.saveData); } catch { return false; } };
+  const shade = (hex, f) => { const n = parseInt(String(hex).slice(1), 16) || 0; const c = [n >> 16, (n >> 8) & 255, n & 255].map((v) => Math.max(0, Math.round(v * (1 - f)))); return '#' + c.map((v) => v.toString(16).padStart(2, '0')).join(''); };
+  const lang = () => (typeof LANG !== 'undefined' ? LANG : 'en');
+  const greet = (t) => (lang() === 'ha' && t.greeting_ha ? t.greeting_ha : t.greeting);
+  const valid = (t) => !!(t && t.start <= today() && t.end >= today());
+  const STAR = 'M0-7 2.1-2.4 7-2.2 3.2 1 4.3 5.9 0 3.3-4.3 5.9-3.2 1-7-2.2-2.1-2.4Z', MOON = 'M3-7A8 8 0 1 0 8 3 6.5 6.5 0 0 1 3-7Z', SPARK = 'M0-6 1.4-1.4 6 0 1.4 1.4 0 6-1.4 1.4-6 0-1.4-1.4Z';
+
+  function orn(kind, accent) {
+    let b = '';
+    if (kind === 'lights') {
+      const cols = ['#ff4b4b', '#ffd23f', '#3ddc84', '#4aa8ff'];
+      b = '<path d="M0 4' + Array.from({ length: 8 }, (_, i) => ` Q${i * 50 + 25} 30 ${i * 50 + 50} 4`).join('') + '" fill="none" stroke="#10142a" stroke-opacity=".6" stroke-width="1.6"/>'
+        + Array.from({ length: 8 }, (_, i) => `<g class="th-bulb" style="animation-delay:${(i * .23).toFixed(2)}s"><rect x="${i * 50 + 23}" y="14" width="4" height="5" rx="1" fill="#6b7280"/><ellipse cx="${i * 50 + 25}" cy="23" rx="4.6" ry="6.2" fill="${cols[i % 4]}"/></g>`).join('');
+    } else if (kind === 'moons') {
+      b = Array.from({ length: 7 }, (_, i) => { const x = 28 + i * 57, L = 10 + (i % 3) * 8, y = L + 7; return `<line x1="${x}" y1="0" x2="${x}" y2="${L}" stroke="#ffe48a" stroke-opacity=".7"/><g class="th-bulb" style="animation-delay:${(i * .3).toFixed(2)}s"><path transform="translate(${x} ${y})${i % 2 ? '' : ' scale(.9)'}" d="${i % 2 ? MOON : STAR}" fill="#ffe48a"/></g>`; }).join('');
+    } else if (kind === 'bunting') {
+      b = '<path d="M0 3H400" stroke="#10142a" stroke-opacity=".5" stroke-width="1.4"/>' + Array.from({ length: 16 }, (_, i) => `<path d="M${i * 25 + 2} 3H${i * 25 + 23}L${i * 25 + 12.5} 25Z" fill="${i % 2 ? '#ffffff' : accent}" stroke="rgba(0,0,0,.18)" stroke-width=".6"/>`).join('');
+    } else if (kind === 'sparkles') {
+      b = Array.from({ length: 9 }, (_, i) => `<g class="th-bulb" style="animation-delay:${(i * .27).toFixed(2)}s"><path transform="translate(${20 + i * 44} ${10 + (i * 13) % 24}) scale(${(.7 + (i % 3) * .25).toFixed(2)})" d="${SPARK}" fill="${i % 2 ? '#ffe48a' : '#ffffff'}"/></g>`).join('');
+    } else return '';
+    return `<div class="th-orn" data-th><svg viewBox="0 0 400 44" preserveAspectRatio="xMidYMin slice" aria-hidden="true">${b}</svg></div>`;
+  }
+  function fx(kind, n) {
+    if (kind === 'none' || calm()) return '';
+    const cols = ['#ff5c5c', '#ffd23f', '#3ddc84', '#4aa8ff', '#ffffff'];
+    let s = `<div class="th-fx ${kind}" data-th aria-hidden="true">`;
+    for (let i = 0; i < n; i++) {
+      const L = rnd(0, 98).toFixed(1), d = rnd(5, 11).toFixed(1), del = (-rnd(0, 11)).toFixed(1), dx = Math.round(rnd(-30, 30));
+      if (kind === 'snow') { const z = rnd(3, 7).toFixed(1); s += `<i style="left:${L}%;width:${z}px;height:${z}px;animation-duration:${d}s;animation-delay:${del}s;--dx:${dx}px"></i>`; }
+      else if (kind === 'confetti') s += `<i style="left:${L}%;width:6px;height:${Math.round(rnd(7, 12))}px;background:${cols[i % 5]};animation-duration:${d}s;animation-delay:${del}s;--dx:${dx}px"></i>`;
+      else s += `<i style="left:${L}%;top:${rnd(2, 90).toFixed(0)}%;font-size:${Math.round(rnd(9, 17))}px;animation-duration:${rnd(1.6, 3.6).toFixed(1)}s;animation-delay:${del}s">✦</i>`;
+    }
+    return s + '</div>';
+  }
+  const DECO = {
+    santa: { w: 46, h: 40, l: -10, t: -26, r: -16, svg: '<svg viewBox="0 0 48 40"><path d="M7 30C7 14 20 5 34 8c5 1 8 5 8 9l-2 13Z" fill="#d62828"/><rect x="3" y="28" width="40" height="9" rx="4.5" fill="#fff"/><circle cx="41" cy="12" r="5.5" fill="#fff"/></svg>' },
+    crescent: { w: 30, h: 30, l: 40, t: -8, r: 0, svg: `<svg viewBox="-9 -9 18 18"><path d="${MOON}" fill="#ffd75e" transform="translate(-2 1)"/><path d="${STAR}" fill="#fff6c9" transform="translate(5 -4) scale(.5)"/></svg>` },
+    party: { w: 34, h: 38, l: 14, t: -30, r: 8, svg: '<svg viewBox="0 0 34 38"><path d="M17 3 31 36H3Z" fill="#7c3aed"/><path d="M11 20h12l2.5 7h-17Z" fill="#fbbf24"/><circle cx="17" cy="3.5" r="3.5" fill="#fbbf24"/></svg>' },
+  };
+  const deco = (k, s, dy = 0) => { const d = DECO[k]; return d ? `<span class="th-deco" data-th style="width:${d.w * s}px;height:${d.h * s}px;left:${d.l * s}px;top:${d.t * s + dy}px;transform:rotate(${d.r}deg)">${d.svg}</span>` : ''; };
+  const dismissed = (t) => { try { return localStorage.getItem(XKEY) === t.id + '|' + t.start; } catch { return false; } };
+  function banner(t, preview) {
+    if (!(t.banner_title || t.banner_text || t.banner_img) || (!preview && dismissed(t))) return '';
+    const link = t.banner_link && /^https:\/\//.test(t.banner_link) ? t.banner_link : '';
+    return `<div class="th-banner" data-th id="${preview ? 'thPvBanner' : 'thBanner'}" style="--thc:${E(t.accent)};--thd:${shade(t.accent, .38)}">${t.banner_img ? `<img class="tb-img" src="${E(t.banner_img)}" alt="">` : ''}<div class="tb-t">${t.banner_title ? `<b>${E(t.banner_title)}</b>` : ''}${t.banner_text ? `<span>${E(t.banner_text)}</span>` : ''}</div>${link ? `<a class="tb-btn" href="${E(link)}" target="_blank" rel="noopener noreferrer">${E(t.banner_btn || 'Open')}</a>` : ''}${preview ? '' : '<button class="tb-x" aria-label="Close">✕</button>'}</div>`;
+  }
+  let TH = null;
+  function clear() {
+    document.querySelectorAll('[data-th]').forEach((n) => n.remove());
+    document.querySelectorAll('[data-th-orig]').forEach((n) => { n.innerHTML = n.dataset.thOrig; delete n.dataset.thOrig; });
+  }
+  function apply(t) {
+    clear(); if (!valid(t)) return;
+    const g = greet(t);
+    document.querySelectorAll('.ux-hero').forEach((h) => h.insertAdjacentHTML('afterbegin', fx(t.effect, 22) + orn(t.ornament, t.accent)));
+    const hd = document.querySelector('.app>.hd'); if (hd) hd.insertAdjacentHTML('afterbegin', fx(t.effect, 14) + orn(t.ornament, t.accent));
+    if (g) {
+      const tag = document.querySelector('#screen-welcome .ux-tag'); if (tag) { tag.dataset.thOrig = tag.innerHTML; tag.textContent = g; }
+      const sub = document.querySelector('.hd-sub'); if (sub) { sub.dataset.thOrig = sub.innerHTML; sub.textContent = g; }
+    }
+    const av = $('avatar'); if (av) av.insertAdjacentHTML('beforeend', deco(t.avatar_deco, 1));
+    const lav = $('uxAvatar'); if (lav) lav.insertAdjacentHTML('beforeend', deco(t.avatar_deco, 1.3, 18));
+    const bc = document.querySelector('.app>.bal-card'); const bh = banner(t, false);
+    if (bc && bh) { bc.insertAdjacentHTML('afterend', bh); const x = document.querySelector('#thBanner .tb-x'); if (x) x.onclick = () => { try { localStorage.setItem(XKEY, t.id + '|' + t.start); } catch {} const b = $('thBanner'); if (b) b.remove(); }; }
+  }
+  let last = 0;
+  async function load() {
+    try { const c = JSON.parse(localStorage.getItem(KEY) || 'null'); if (c && c.t && c.exp > Date.now()) { TH = c.t; apply(TH); } } catch {}
+    try {
+      const r = await fetch('/api/theme'); const j = await r.json(); TH = j.theme || null; last = Date.now();
+      try { localStorage.setItem(KEY, JSON.stringify({ t: TH, exp: Date.now() + 864e5 })); } catch {}
+      apply(TH);
+    } catch {}
+  }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && Date.now() - last > 20 * 60e3) load(); });
+  if (typeof applyPrefs === 'function') { const _ap = applyPrefs; applyPrefs = function () { _ap(); if (TH) apply(TH); }; }
+  window.thReapply = () => { if (TH) apply(TH); };   // called after the profile/home is shown
+  load();
+
+  /* ------------------------------ Admin: Themes tab ------------------------------ */
+  const tabs = $('adminTabs'), panel = $('page-admin-panel'); if (!tabs || !panel) return;
+  const call = (b) => invokeFn('admin-themes', { body: b });
+  const PRESETS = {
+    christmas: { name: 'Christmas', greeting: '🎄 Merry Christmas', greeting_ha: '🎄 Barka da Kirsimeti', banner_title: 'Merry Christmas from UMARSHOYISUB', banner_text: 'Thank you for staying with us this year.', effect: 'snow', ornament: 'lights', avatar_deco: 'santa', accent: '#c62828', start: '2026-12-15', end: '2026-12-27' },
+    newyear: { name: 'New Year', greeting: '🎆 Happy New Year', greeting_ha: '🎆 Barka da Sabuwar Shekara', banner_title: 'Happy New Year!', banner_text: 'Wishing you a prosperous year ahead.', effect: 'confetti', ornament: 'sparkles', avatar_deco: 'party', accent: '#b8860b', start: '2026-12-28', end: '2027-01-03' },
+    ramadan: { name: 'Ramadan', greeting: '🌙 Ramadan Kareem', greeting_ha: '🌙 Ramadan Kareem', banner_title: 'Ramadan Kareem', banner_text: 'May this month bring you peace and blessings.', effect: 'stars', ornament: 'moons', avatar_deco: 'crescent', accent: '#0f7a46', start: '2027-02-08', end: '2027-03-09' },
+    eid: { name: 'Eid / Sallah', greeting: '🕌 Eid Mubarak', greeting_ha: '🕌 Barka da Sallah', banner_title: 'Eid Mubarak!', banner_text: 'Barka da Sallah from all of us at UMARSHOYISUB.', effect: 'stars', ornament: 'moons', avatar_deco: 'crescent', accent: '#0f7a46', start: '2027-03-10', end: '2027-03-14' },
+    independence: { name: 'Independence Day', greeting: '🇳🇬 Happy Independence Day', greeting_ha: '🇳🇬 Barka da Ranar ’Yancin Kai', banner_title: 'Happy Independence Day', banner_text: 'Proudly Nigerian.', effect: 'confetti', ornament: 'bunting', avatar_deco: 'none', accent: '#0a7d3b', start: '2027-09-28', end: '2027-10-02' },
+    custom: { name: 'My season', greeting: '', greeting_ha: '', banner_title: '', banner_text: '', effect: 'none', ornament: 'none', avatar_deco: 'none', accent: '#1d4ed8', start: '', end: '' },
+  };
+  tabs.insertAdjacentHTML('beforeend', '<button class="atab" data-tab="th" onclick="adminSetTab(\'th\')">Themes</button>');
+  panel.querySelector('.page-body').insertAdjacentHTML('beforeend', `<div id="atab-th" style="display:none;">
+    <div id="thListBox"><button class="btn-sm" style="background:var(--blue-1);margin-bottom:12px;" id="thNew">+ New season</button><div class="admin-count" id="thCount"></div><div id="thList"></div></div>
+    <div id="thForm" style="display:none;">
+      <div class="admin-count" id="thFTitle">New season</div>
+      <div class="th-prevhero" id="thPrev"></div><div id="thPrevBn" style="margin:0 0 4px;"></div>
+      <label class="thf-l">Start from a ready-made season</label><div class="chips" id="thPresets">${Object.entries(PRESETS).map(([k, p]) => `<button class="atab" data-p="${k}">${E(k === 'custom' ? 'Blank' : p.name)}</button>`).join('')}</div>
+      <div class="sub" style="margin:0 0 6px;font-size:11.5px;">Ramadan and Sallah depend on the moon sighting. The dates here are only a guess, so please correct them.</div>
+      <label class="thf-l">Season name (only you see it)</label><input class="thf-in" id="thfName" maxlength="40">
+      <div class="thf-row"><div><label class="thf-l">First day</label><input class="thf-in" id="thfStart" type="date"></div><div><label class="thf-l">Last day</label><input class="thf-in" id="thfEnd" type="date"></div></div>
+      <label class="thf-l">Greeting (English)</label><input class="thf-in" id="thfG" maxlength="50" placeholder="🎄 Merry Christmas">
+      <label class="thf-l">Greeting (Hausa)</label><input class="thf-in" id="thfGh" maxlength="50" placeholder="🎄 Barka da Kirsimeti">
+      <label class="thf-l">Banner title (home page, optional)</label><input class="thf-in" id="thfBt" maxlength="60">
+      <label class="thf-l">Banner text (optional)</label><input class="thf-in" id="thfBx" maxlength="140">
+      <div class="thf-row"><div><label class="thf-l">Button text (optional)</label><input class="thf-in" id="thfBb" maxlength="20"></div><div><label class="thf-l">Button link (https://…)</label><input class="thf-in" id="thfBl" maxlength="300" inputmode="url"></div></div>
+      <label class="thf-l">Banner picture (optional, PNG/JPG, small)</label><div style="display:flex;gap:10px;align-items:center;"><input id="thfFile" type="file" accept="image/png,image/jpeg,image/webp" style="flex:1;min-width:0;"><img id="thfThumb" alt="" style="display:none;height:44px;border-radius:8px;"><button class="btn-sm" id="thfRmImg" style="display:none;background:var(--danger);">Remove</button></div>
+      <div class="thf-row"><div><label class="thf-l">Falling effect</label><select class="thf-sel" id="thfFx"><option value="none">None</option><option value="snow">Snow</option><option value="stars">Twinkling stars</option><option value="confetti">Confetti</option></select></div>
+      <div><label class="thf-l">Top decoration</label><select class="thf-sel" id="thfOrn"><option value="none">None</option><option value="lights">Christmas lights</option><option value="moons">Hanging moons &amp; stars</option><option value="bunting">Flags (bunting)</option><option value="sparkles">Sparkles</option></select></div></div>
+      <div class="thf-row"><div><label class="thf-l">On the profile picture</label><select class="thf-sel" id="thfDeco"><option value="none">None</option><option value="santa">Santa hat</option><option value="crescent">Moon &amp; star</option><option value="party">Party hat</option></select></div>
+      <div><label class="thf-l">Banner colour</label><input class="thf-in" id="thfAcc" type="color" style="height:42px;padding:3px;"></div></div>
+      <div style="display:flex;align-items:center;gap:10px;margin-top:14px;"><label class="toggle-switch"><input type="checkbox" id="thfOn" checked><span class="toggle-slider"></span></label><span class="sub" style="margin:0;">Switched on (it shows only between the two dates)</span></div>
+      <div style="display:flex;gap:8px;margin-top:16px;flex-wrap:wrap;"><button class="btn-sm" style="background:var(--blue-1);flex:1;" id="thfSave">Save</button><button class="btn-sm" style="background:var(--soft);color:var(--blue-1);flex:1;" id="thfCancel">Cancel</button><button class="btn-sm" style="background:var(--danger);display:none;" id="thfDel">Delete</button></div>
+    </div></div>`);
+  const _prev = adminSetTab;
+  adminSetTab = function (t) {
+    const box = $('atab-th'); if (!box) return _prev(t);
+    if (t === 'th') { document.querySelectorAll('#adminTabs .atab').forEach((b) => b.classList.toggle('on', b.dataset.tab === 'th')); document.querySelectorAll('#page-admin-panel [id^="atab-"]').forEach((x) => { x.style.display = 'none'; }); box.style.display = 'block'; list(); }
+    else { box.style.display = 'none'; _prev(t); }
+  };
+  let ITEMS = [], F = { id: null, img: '', imgUrl: '' };
+  const STATE = { live: ['Live now', '#0f7a46'], scheduled: ['Scheduled', '#1d4ed8'], ended: ['Ended', '#6b7280'], off: ['Switched off', '#6b7280'] };
+  const fmt = (d) => { try { return new Date(d + 'T00:00:00').toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }); } catch { return d; } };
+  async function list() {
+    const r = await call({ action: 'list' }), box = $('thList'); if (!box) return;
+    if (r.errMsg) { box.innerHTML = '<div class="empty-note">' + E(r.errMsg) + '</div>'; return; }
+    ITEMS = r.data.items; $('thCount').textContent = ITEMS.length + ' season' + (ITEMS.length === 1 ? '' : 's');
+    box.innerHTML = ITEMS.length ? ITEMS.map((t, i) => { const s = STATE[t.state] || STATE.off; const used = t.id === r.data.live_id;
+      return `<div class="arow" style="cursor:default;"><div class="top"><span><b>${E(t.name)}</b></span><span class="sub" style="margin:0;color:${s[1]};font-weight:800;">${s[0]}${t.state === 'live' && !used ? ' (another one is used)' : ''}</span></div>
+      <div class="sub" style="margin-top:4px;">${fmt(t.start_date)} → ${fmt(t.end_date)}<br>${E(t.greeting || '')}${t.greeting_ha ? ' · ' + E(t.greeting_ha) : ''}</div>
+      <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;"><button class="btn-sm" style="background:var(--blue-1);" data-ed="${i}">Edit</button><button class="btn-sm" style="background:var(--soft);color:var(--blue-1);" data-cp="${i}">Copy for next year</button><button class="btn-sm" style="background:${t.enabled ? '#6b7280' : '#0f7a46'};" data-on="${i}">${t.enabled ? 'Switch off' : 'Switch on'}</button></div></div>`; }).join('')
+      : '<div class="empty-note">No seasons yet. Press “+ New season”.</div>';
+  }
+  const g = (id) => $(id).value;
+  function read() { return { name: g('thfName'), start_date: g('thfStart'), end_date: g('thfEnd'), greeting: g('thfG'), greeting_ha: g('thfGh'), banner_title: g('thfBt'), banner_text: g('thfBx'), banner_btn: g('thfBb'), banner_link: g('thfBl'), banner_img: F.img, effect: g('thfFx'), ornament: g('thfOrn'), avatar_deco: g('thfDeco'), accent: g('thfAcc'), enabled: $('thfOn').checked, preset: F.preset || '' }; }
+  function fill(t) {
+    $('thfName').value = t.name || ''; $('thfStart').value = t.start || t.start_date || ''; $('thfEnd').value = t.end || t.end_date || ''; $('thfG').value = t.greeting || ''; $('thfGh').value = t.greeting_ha || '';
+    $('thfBt').value = t.banner_title || ''; $('thfBx').value = t.banner_text || ''; $('thfBb').value = t.banner_btn || ''; $('thfBl').value = t.banner_link || '';
+    $('thfFx').value = t.effect || 'none'; $('thfOrn').value = t.ornament || 'none'; $('thfDeco').value = t.avatar_deco || 'none'; $('thfAcc').value = t.accent || '#1d4ed8'; $('thfOn').checked = t.enabled !== false;
+    F.img = t.banner_img_key || ''; F.imgUrl = t.banner_img_url || ''; img(); prev();
+  }
+  function img() { const th = $('thfThumb'); th.style.display = F.imgUrl ? '' : 'none'; if (F.imgUrl) th.src = F.imgUrl; $('thfRmImg').style.display = F.imgUrl ? '' : 'none'; }
+  function prev() {
+    const v = read(), t = { ...v, banner_img: F.imgUrl }, gr = (lang() === 'ha' && v.greeting_ha ? v.greeting_ha : v.greeting) || 'UMARSHOYI-SUB';
+    $('thPrev').innerHTML = fx(v.effect, 14).replace('data-th', '') + orn(v.ornament, v.accent).replace('data-th', '') + `<div style="position:relative;z-index:2;padding:46px 16px 0;display:flex;justify-content:space-between;align-items:center;"><div><b style="color:#ffd75e;font-size:15px;">UMARSHOYI-SUB</b><div style="font-size:12.5px;margin-top:2px;">${E(gr)}</div></div><div style="position:relative;width:54px;height:54px;border-radius:50%;background:linear-gradient(145deg,#ffe48a,#f5a800);padding:3px;"><div style="width:100%;height:100%;border-radius:50%;background:#1d4ed8;"></div>${deco(v.avatar_deco, .87).replace('data-th', '')}</div></div>`;
+    $('thPrevBn').innerHTML = banner(t, true).replace(' data-th', '');
+  }
+  const show = (on) => { $('thListBox').style.display = on ? 'none' : ''; $('thForm').style.display = on ? 'block' : 'none'; };
+  const nextYear = (d) => (d ? String(+d.slice(0, 4) + 1) + d.slice(4) : '');
+  $('thNew').onclick = () => { F = { id: null, img: '', imgUrl: '', preset: 'custom' }; $('thFTitle').textContent = 'New season'; $('thfDel').style.display = 'none'; fill(PRESETS.custom); show(true); };
+  $('thPresets').addEventListener('click', (e) => { const b = e.target.closest('[data-p]'); if (!b) return; const p = PRESETS[b.dataset.p]; F.preset = b.dataset.p; const keep = { banner_img_key: F.img, banner_img_url: F.imgUrl }; fill({ ...p, ...keep }); });
+  $('thForm').addEventListener('input', prev); $('thForm').addEventListener('change', prev);
+  $('thfCancel').onclick = () => show(false);
+  $('thfRmImg').onclick = () => { F.img = ''; F.imgUrl = ''; img(); prev(); };
+  $('thfSave').onclick = async () => {
+    setLoading('thfSave', true); const r = await call({ action: 'save', id: F.id, ...read() }); setLoading('thfSave', false, 'Save');
+    if (r.errMsg) { showToast(r.errMsg, 'error'); return; } showToast('Season saved', 'success'); show(false); list(); load();
+  };
+  $('thfDel').onclick = async () => {
+    if (!F.id || !await UMAlert.ask('Delete this season? This cannot be undone.')) return;
+    const r = await call({ action: 'delete', id: F.id }); if (r.errMsg) { showToast(r.errMsg, 'error'); return; } showToast('Deleted', 'success'); show(false); list(); load();
+  };
+  $('thList').addEventListener('click', async (e) => {
+    const ed = e.target.closest('[data-ed]'), cp = e.target.closest('[data-cp]'), on = e.target.closest('[data-on]');
+    if (ed) { const t = ITEMS[+ed.dataset.ed]; F = { id: t.id, img: t.banner_img || '', imgUrl: t.banner_img_url || '', preset: t.preset || '' }; $('thFTitle').textContent = 'Edit season'; $('thfDel').style.display = ''; fill({ ...t, banner_img_key: t.banner_img || '' }); show(true); }
+    if (cp) { const t = ITEMS[+cp.dataset.cp]; F = { id: null, img: t.banner_img || '', imgUrl: t.banner_img_url || '', preset: t.preset || '' }; $('thFTitle').textContent = 'New season (copy)'; $('thfDel').style.display = 'none'; fill({ ...t, name: t.name + ' (next year)', start: nextYear(t.start_date), end: nextYear(t.end_date), banner_img_key: t.banner_img || '' }); show(true); }
+    if (on) { const t = ITEMS[+on.dataset.on]; const r = await call({ action: 'save', id: t.id, ...t, banner_img: t.banner_img || '', enabled: !t.enabled }); if (r.errMsg) showToast(r.errMsg, 'error'); else { showToast(t.enabled ? 'Switched off' : 'Switched on', 'success'); list(); load(); } }
+  });
+  $('thfFile').onchange = async (e) => {
+    const f = e.target.files[0]; e.target.value = ''; if (!f) return; if (!/^image\/(png|jpeg|webp)$/.test(f.type)) { showToast('Choose a PNG, JPG or WEBP picture', 'error'); return; }
+    try {
+      const im = new Image(); const u = URL.createObjectURL(f); await new Promise((ok, no) => { im.onload = ok; im.onerror = no; im.src = u; });
+      const k = Math.min(1, 640 / im.width, 320 / im.height), c = document.createElement('canvas'); c.width = Math.max(1, Math.round(im.width * k)); c.height = Math.max(1, Math.round(im.height * k)); c.getContext('2d').drawImage(im, 0, 0, c.width, c.height); URL.revokeObjectURL(u);
+      let d = c.toDataURL('image/png'); const len = (x) => Math.floor((x.length - x.indexOf(',') - 1) * 3 / 4);
+      for (const q of [0.88, 0.75, 0.6]) { if (len(d) <= 280 * 1024) break; d = c.toDataURL('image/jpeg', q); }
+      if (len(d) > 280 * 1024) { showToast('The picture is too large. Choose a simpler one.', 'error'); return; }
+      const r = await call({ action: 'upload_image', data: d }); if (r.errMsg) { showToast(r.errMsg, 'error'); return; }
+      F.img = r.data.key; F.imgUrl = d; img(); prev();
+    } catch { showToast('The picture could not be read', 'error'); }
+  };
+})();
+</script>
+
 <script>
 /* ============ Support Inbox: admin conversations + customer ticket thread + red dots ============ */
 (function () {
@@ -7257,7 +7467,7 @@ window.UMSound = (function () {
       <div style="margin-top:8px;font-size:11px;color:var(--sub);">Customers' Share &amp; Sell PINs are passed to VendPower and never saved. Credits to the customer are capped at what VendPower actually paid you.</div></div>`;
     const WD = S.withdraw || {};
     h += `<div class="mg-card"><div class="mg-h">Bank withdrawals</div><div class="mg-s">Who pays customers' Airtime-to-Cash and Exchange withdrawals to their bank.</div>
-      <select id="prWdProv" style="width:100%;margin-top:10px;padding:10px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--text);"><option value="flutterwave" ${WD.provider !== 'payvessel' ? 'selected' : ''}>Flutterwave</option><option value="payvessel" ${WD.provider === 'payvessel' ? 'selected' : ''}>PayVessel</option><option value="manual" ${WD.provider === 'manual' ? 'selected' : ''}>Manual (I send it myself)</option></select>
+      <select id="prWdProv" style="width:100%;margin-top:10px;padding:10px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--text);"><option value="flutterwave" ${WD.provider !== 'payvessel' && WD.provider !== 'manual' ? 'selected' : ''}>Flutterwave</option><option value="payvessel" ${WD.provider === 'payvessel' ? 'selected' : ''}>PayVessel</option><option value="manual" ${WD.provider === 'manual' ? 'selected' : ''}>Manual (I send it myself)</option></select>
       <div style="display:flex;gap:8px;margin-top:10px;"><button class="btn-primary" id="prWdSave" style="flex:1;">Save</button><button class="btn-ghost" id="prWdTest" style="flex:1;">Check PayVessel balance</button></div>
       <div id="prWdMsg" style="font-size:12px;margin-top:8px;color:var(--sub);"></div>
       <div style="margin-top:10px;font-size:11.5px;color:var(--sub);line-height:1.6;">PayVessel pays from <b>your PayVessel wallet balance</b>, so keep money in it. Flutterwave pays from your Flutterwave balance and needs its server address whitelisted. <b>Manual</b>: no provider is used. Each request waits as pending, you send the money yourself from your own bank app, then press Mark as paid in the <b>Withdrawals</b> tab (or Reject to refund the customer). Changing this only affects NEW withdrawals; old ones finish with the provider they started with. Fees by amount are set in <b>Settings → Withdrawals</b>.</div></div>`;

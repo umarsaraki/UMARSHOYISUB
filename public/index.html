@@ -6262,6 +6262,55 @@ window.UMSound = (function () {
 </script>
 
 <script>
+/* ============ Admin: Withdrawals tab (manual payouts: send the money yourself, then confirm or reject) ============ */
+(function () {
+  const $ = (id) => document.getElementById(id), E = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const call = (b) => invokeFn('admin-manage-users', { body: b });
+  const S = { f: 'attention', offset: 0, items: [] };
+  const tabs = $('adminTabs'), panel = $('page-admin-panel'); if (!tabs || !panel) return;
+  tabs.insertAdjacentHTML('beforeend', '<button class="atab" data-tab="wdq" onclick="adminSetTab(\'wdq\')">Withdrawals<span id="wdqDot"></span></button>');
+  panel.querySelector('.page-body').insertAdjacentHTML('beforeend', '<div id="atab-wdq" style="display:none;"><div class="chips" id="wdqChips"><button class="atab on" data-f="attention">To pay</button><button class="atab" data-f="done">Paid</button><button class="atab" data-f="all">All</button></div><div class="admin-count" id="wdqCount"></div><div id="wdqList"></div></div>');
+  const _prev = adminSetTab;
+  adminSetTab = function (t) {
+    const box = $('atab-wdq'); if (!box) return _prev(t);
+    if (t === 'wdq') {
+      document.querySelectorAll('#adminTabs .atab').forEach((b) => b.classList.toggle('on', b.dataset.tab === 'wdq'));
+      document.querySelectorAll('#page-admin-panel [id^="atab-"]').forEach((x) => { x.style.display = 'none'; });
+      box.style.display = 'block'; load(true);
+    } else { box.style.display = 'none'; _prev(t); }
+  };
+  const naira = (n) => '₦' + Number(n || 0).toLocaleString();
+  async function dot() { const r = await call({ action: 'list_withdrawals', filter: 'attention', offset: 0 }); const d = $('wdqDot'); if (d && !r.errMsg) d.textContent = r.data.total ? ' (' + r.data.total + ')' : ''; }
+  async function load(reset) {
+    if (reset) { S.offset = 0; S.items = []; }
+    const r = await call({ action: 'list_withdrawals', filter: S.f, offset: S.offset }), list = $('wdqList'); if (!list) return;
+    if (r.errMsg) { list.innerHTML = '<div class="empty-note">' + E(r.errMsg) + '</div>'; return; }
+    S.items = S.items.concat(r.data.items); S.offset += r.data.items.length;
+    $('wdqCount').textContent = r.data.total + ' withdrawal' + (r.data.total === 1 ? '' : 's');
+    list.innerHTML = S.items.length ? S.items.map((w, i) => {
+      const open = w.status === 'pending' || w.status === 'processing';
+      const st = { pending: 'To pay', processing: 'To pay', successful: 'Paid', reversed: 'Refunded' }[w.status] || w.status;
+      return `<div class="arow" style="cursor:default;"><div class="top"><span><b>Send ${naira(w.net)}</b></span><span class="sub" style="margin:0;">${E(st)}</span></div>
+      <div class="sub" style="margin-top:6px;line-height:1.7;"><b>${E(w.bank_name)}</b><br><span style="font-size:15px;font-weight:800;letter-spacing:.5px;">${E(w.account_number)}</span><br>${E(w.account_name)}<br>Requested ${naira(w.amount)} · fee ${naira(w.fee)}<br>@${E(w.username)}${w.phone ? ' · ' + E(w.phone) : ''}<br>${E(new Date(w.created_at + 'Z').toLocaleString())}${w.error ? '<br><span style="color:var(--danger);">' + E(w.error) + '</span>' : ''}${open && !w.manual ? '<br><span style="color:var(--danger);">This one was started with a provider. Check it there before you pay.</span>' : ''}</div>
+      ${open ? `<div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;"><button class="btn-sm" style="background:var(--soft);color:var(--blue-1);" data-cp="${i}">Copy account no.</button><button class="btn-sm" style="background:#0f7a46;" data-ok="${i}">Mark as paid</button><button class="btn-sm" style="background:var(--danger);" data-no="${i}">Reject & refund</button></div>` : ''}</div>`;
+    }).join('') + (S.offset < r.data.total ? '<button class="btn-outline" id="wdqMore">Load more</button>' : '') : '<div class="empty-note">Nothing here.</div>';
+    const m = $('wdqMore'); if (m) m.onclick = () => load(false);
+    dot();
+  }
+  $('wdqChips').addEventListener('click', (e) => { const b = e.target.closest('[data-f]'); if (!b) return; S.f = b.dataset.f; document.querySelectorAll('#wdqChips .atab').forEach((x) => x.classList.toggle('on', x === b)); load(true); });
+  $('wdqList').addEventListener('click', async (e) => {
+    const cp = e.target.closest('[data-cp]'), ok = e.target.closest('[data-ok]'), no = e.target.closest('[data-no]');
+    if (cp) { const w = S.items[+cp.dataset.cp]; try { await navigator.clipboard.writeText(String(w.account_number)); showToast('Copied', 'success'); } catch { showToast(String(w.account_number), 'info'); } return; }
+    if (ok) { const w = S.items[+ok.dataset.ok]; if (!await UMAlert.ask('Only press this AFTER you have sent ' + naira(w.net) + ' to ' + w.account_name + ' (' + w.bank_name + '). The customer will be told it was sent. Continue?')) return;
+      const r = await call({ action: 'resolve_withdrawal', id: w.id, resolution: 'success' }); showToast(r.errMsg || 'Marked as paid', r.errMsg ? 'error' : 'success'); load(true); return; }
+    if (no) { const w = S.items[+no.dataset.no]; if (!await UMAlert.ask('Reject this withdrawal? ' + naira(w.amount) + ' goes back to the customer\'s wallet. Do NOT do this if you already sent the money.')) return;
+      const r = await call({ action: 'resolve_withdrawal', id: w.id, resolution: 'reverse', reason: 'Could not be paid' }); showToast(r.errMsg || 'Refunded to the customer', r.errMsg ? 'error' : 'success'); load(true); }
+  });
+  setTimeout(dot, 3000);
+})();
+</script>
+
+<script>
 /* ============ Support Inbox: admin conversations + customer ticket thread + red dots ============ */
 (function () {
   const $ = (id) => document.getElementById(id), E = (s) => esc(s);
@@ -7208,10 +7257,10 @@ window.UMSound = (function () {
       <div style="margin-top:8px;font-size:11px;color:var(--sub);">Customers' Share &amp; Sell PINs are passed to VendPower and never saved. Credits to the customer are capped at what VendPower actually paid you.</div></div>`;
     const WD = S.withdraw || {};
     h += `<div class="mg-card"><div class="mg-h">Bank withdrawals</div><div class="mg-s">Who pays customers' Airtime-to-Cash and Exchange withdrawals to their bank.</div>
-      <select id="prWdProv" style="width:100%;margin-top:10px;padding:10px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--text);"><option value="flutterwave" ${WD.provider !== 'payvessel' ? 'selected' : ''}>Flutterwave</option><option value="payvessel" ${WD.provider === 'payvessel' ? 'selected' : ''}>PayVessel</option></select>
+      <select id="prWdProv" style="width:100%;margin-top:10px;padding:10px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--text);"><option value="flutterwave" ${WD.provider !== 'payvessel' ? 'selected' : ''}>Flutterwave</option><option value="payvessel" ${WD.provider === 'payvessel' ? 'selected' : ''}>PayVessel</option><option value="manual" ${WD.provider === 'manual' ? 'selected' : ''}>Manual (I send it myself)</option></select>
       <div style="display:flex;gap:8px;margin-top:10px;"><button class="btn-primary" id="prWdSave" style="flex:1;">Save</button><button class="btn-ghost" id="prWdTest" style="flex:1;">Check PayVessel balance</button></div>
       <div id="prWdMsg" style="font-size:12px;margin-top:8px;color:var(--sub);"></div>
-      <div style="margin-top:10px;font-size:11.5px;color:var(--sub);line-height:1.6;">PayVessel pays from <b>your PayVessel wallet balance</b>, so keep money in it. Flutterwave pays from your Flutterwave balance and needs its server address whitelisted. Changing this only affects NEW withdrawals; old ones finish with the provider they started with. Fees by amount are set in <b>Settings → Withdrawals</b>.</div></div>`;
+      <div style="margin-top:10px;font-size:11.5px;color:var(--sub);line-height:1.6;">PayVessel pays from <b>your PayVessel wallet balance</b>, so keep money in it. Flutterwave pays from your Flutterwave balance and needs its server address whitelisted. <b>Manual</b>: no provider is used. Each request waits as pending, you send the money yourself from your own bank app, then press Mark as paid in the <b>Withdrawals</b> tab (or Reject to refund the customer). Changing this only affects NEW withdrawals; old ones finish with the provider they started with. Fees by amount are set in <b>Settings → Withdrawals</b>.</div></div>`;
     const TGS = S.telegram || {};
     h += `<div class="mg-card"><div class="mg-h">Telegram bot</div><div class="mg-s">Customers can use the whole app inside Telegram. ${TGS.token_set ? '<b style="color:#0a8f4e">Token saved</b>' : '<b style="color:#c2410c">No token yet</b>'}</div>
       <input id="prTgTok" type="password" autocomplete="off" placeholder="${TGS.token_set ? 'Token saved. Paste a new one to replace it' : 'Paste the bot token from BotFather'}" style="width:100%;margin-top:10px;padding:10px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--text);">

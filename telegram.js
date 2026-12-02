@@ -260,7 +260,8 @@ async function runAct(c, act, pin) {
   }
   await c.reset();
   const d = j.data || j;
-  if (d.pending) return c.send('⏳ ' + esc(d.message || 'Your request is being processed. We will notify you when it is done.'), REPLY_KB);
+  const gwl = d.giveaway ? `\n🎁 <b>${esc(d.giveaway.name)}</b>: you saved ${N(d.giveaway.discount)}` : '';
+  if (d.pending) return c.send('⏳ ' + esc(d.message || 'Your request is being processed. We will notify you when it is done.') + gwl, REPLY_KB);
   if (act.fn === 'exchange-create' && d.link) return c.send(`🌍 Your payment link is ready. You will receive about <b>${N(d.receive_ngn)}</b> in your Exchange Wallet after payment.`, KB([{ text: '💳 Pay now', url: d.link }]));
   let t = '✅ <b>Successful</b>';
   if (act.fn === 'a2c-convert') t += `\n${N(d.credited)} was added to your Airtime-to-Cash Wallet.`;
@@ -268,6 +269,7 @@ async function runAct(c, act, pin) {
   if (d.token) t += `\n🔑 Token: <code>${esc(d.token)}</code>${d.units ? '\nUnits: ' + esc(d.units) : ''}`;
   if (act.fn === 'buy-exam-pin' && d.id) { const x = await c.fn('tx-detail', { id: d.id }); const ref = x.j && x.j.transaction && x.j.transaction.reference; if (ref) t += '\n\n🎓 Your PIN(s):\n' + pinsText(ref); }
   if (act.note) t += '\n' + esc(act.note);
+  t += gwl;
   return c.send(t, REPLY_KB);
 }
 
@@ -504,7 +506,10 @@ async function confirmNumber(c) {
   const st = c.st;
   if (st.flow === 'data') {
     const p = st.plans[st.pi];
-    await c.set({ step: 'confirm', act: { fn: 'buy-data', body: { network: st.net, planCode: p[0], phone: st.phone } }, sum: `📶 <b>${p[2]} ${NETLABEL[st.net]} ${esc(p[1])}</b> · ${esc(p[3])}\nNumber: <code>${st.phone}</code>\nPrice: <b>${N(p[4])}</b>` });
+    let gq = null; try { const q = (await c.fn('get-giveaway-quote', { network: st.net, planCode: p[0], phone: st.phone })).j; if (q && q.eligible) gq = q; } catch {}
+    const body = { network: st.net, planCode: p[0], phone: st.phone }; if (gq) body.giveaway = gq.id;
+    const price = gq ? `<s>${N(p[4])}</s> <b>${gq.pay > 0 ? N(gq.pay) : 'FREE'}</b>\n🎁 <b>${esc(gq.name)}</b>: you save ${N(gq.discount)} (${gq.left} left)` : `<b>${N(p[4])}</b>`;
+    await c.set({ step: 'confirm', act: { fn: 'buy-data', body }, sum: `📶 <b>${p[2]} ${NETLABEL[st.net]} ${esc(p[1])}</b> · ${esc(p[3])}\nNumber: <code>${st.phone}</code>\nPrice: ${price}` });
   } else {
     await c.set({ step: 'confirm', act: { fn: 'buy-airtime', body: { network: st.net, phone: st.phone, amount: st.amt } }, sum: `📞 <b>${N(st.amt)} ${NETLABEL[st.net]} airtime</b>\nNumber: <code>${st.phone}</code>${st.fee ? '\nService fee: ' + N(st.fee) : ''}\nTotal: <b>${N(st.amt + st.fee)}</b>` });
   }

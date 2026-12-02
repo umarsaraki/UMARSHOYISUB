@@ -22,6 +22,11 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
   `CREATE TABLE IF NOT EXISTS themes (id TEXT PRIMARY KEY, name TEXT NOT NULL, preset TEXT, enabled INTEGER NOT NULL DEFAULT 1, start_date TEXT NOT NULL, end_date TEXT NOT NULL, greeting TEXT, greeting_ha TEXT, banner_title TEXT, banner_text TEXT, banner_btn TEXT, banner_link TEXT, banner_img TEXT, effect TEXT NOT NULL DEFAULT 'none', ornament TEXT NOT NULL DEFAULT 'none', avatar_deco TEXT NOT NULL DEFAULT 'none', accent TEXT NOT NULL DEFAULT '#1d4ed8', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
   `CREATE TABLE IF NOT EXISTS theme_files (key TEXT PRIMARY KEY, mime TEXT NOT NULL, b64 TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
+  `CREATE TABLE IF NOT EXISTS giveaways (id TEXT PRIMARY KEY, name TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, start_date TEXT NOT NULL, end_date TEXT NOT NULL, max_winners INTEGER NOT NULL, free_mb INTEGER NOT NULL DEFAULT 1024, networks TEXT NOT NULL DEFAULT '', categories TEXT NOT NULL DEFAULT '', new_user_days INTEGER NOT NULL DEFAULT 0, budget_ngn REAL NOT NULL DEFAULT 0, max_discount REAL NOT NULL DEFAULT 0, per_user INTEGER NOT NULL DEFAULT 1, per_phone INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
+  `CREATE TABLE IF NOT EXISTS giveaway_claims (id TEXT PRIMARY KEY, giveaway_id TEXT NOT NULL, user_id TEXT NOT NULL, tx_id TEXT NOT NULL UNIQUE, phone TEXT NOT NULL, network TEXT, plan_code TEXT, size TEXT, discount REAL NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'reserved', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
+  `CREATE INDEX IF NOT EXISTS idx_gwc_g ON giveaway_claims(giveaway_id, status)`,
+  `CREATE INDEX IF NOT EXISTS idx_gwc_u ON giveaway_claims(giveaway_id, user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_gwc_p ON giveaway_claims(giveaway_id, phone)`,
   `CREATE TABLE IF NOT EXISTS virtual_accounts (user_id TEXT PRIMARY KEY REFERENCES users(id), account_number TEXT, bank_name TEXT, account_name TEXT, tx_ref TEXT UNIQUE, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
   `CREATE TABLE IF NOT EXISTS otps (user_id TEXT NOT NULL, phone TEXT NOT NULL, code_hash TEXT NOT NULL, expires_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, verified_until INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, PRIMARY KEY (user_id, phone))`,
   `CREATE TABLE IF NOT EXISTS remittances (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), tx_ref TEXT NOT NULL UNIQUE, currency TEXT NOT NULL, source_amount REAL NOT NULL, rate REAL NOT NULL, fee_percent REAL NOT NULL, fee_amount REAL NOT NULL, receive_ngn REAL NOT NULL, bank_code TEXT NOT NULL, bank_name TEXT, account_number TEXT NOT NULL, account_name TEXT, status TEXT NOT NULL DEFAULT 'awaiting_payment', flw_tx_id TEXT, payout_ref TEXT, payout_attempts INTEGER NOT NULL DEFAULT 0, error TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
@@ -725,14 +730,14 @@ async function settlePurchase(env, txId, outcome, extra = {}) {
   if (!t) return false;                                   // already settled: nothing to do (safe to call twice)
   if (outcome === 'success') {
     const r = await env.DB.prepare("UPDATE transactions SET updated_at=CURRENT_TIMESTAMP, status='successful', provider_ref=COALESCE(?,provider_ref) WHERE id=? AND status='pending'").bind(extra.ref ?? null, txId).run();
-    if (r.meta.changes === 1) { await txEvent(env, txId, 'success'); await agentCashback(env, txId); return true; }
+    if (r.meta.changes === 1) { await txEvent(env, txId, 'success'); await agentCashback(env, txId); await gwSettle(env, txId, 'success'); return true; }
     return false;
   }
   const r = await env.DB.batch([
     env.DB.prepare("UPDATE profiles SET balance_ngn=balance_ngn+? WHERE id=? AND EXISTS(SELECT 1 FROM transactions WHERE id=? AND status='pending')").bind(t.amount, t.user_id, txId),
     env.DB.prepare("UPDATE transactions SET updated_at=CURRENT_TIMESTAMP, status='failed' WHERE id=? AND status='pending'").bind(txId),
   ]);
-  if (r[1].meta.changes === 1) { await txEvent(env, txId, 'fail'); return true; }
+  if (r[1].meta.changes === 1) { await txEvent(env, txId, 'fail'); await gwSettle(env, txId, 'failed'); return true; }
   return false;
 }
 // After a successful purchase, keep what the provider REALLY took from our wallet, so "My Profit" is exact.
@@ -790,21 +795,30 @@ async function reconcilePending(env) {
 }
 
 const PENDING_MSG = 'Your request is being processed. Check Transaction History for the result. Please do not pay again.';
-async function purchase(env, user, { pin, type, label, price, cost, kind, params, quantity, pk }) {
+async function purchase(env, user, { pin, type, label, price, cost, kind, params, quantity, pk, gw }) {
   if (['data', 'airtime', 'cable', 'electricity', 'exam', 'data-card', 'airtime-card'].includes(kind) && !providerReady(env, kind)) return fail('This service is temporarily unavailable. Please try again later.', 503);   // provider switched off in Admin -> Providers
   const pinErr = await verifyPin(env, user.id, pin);
   if (pinErr) return fail(pinErr);
   price = money(price);
   const txId = uid();
+  // Giveaway: reserve a slot (one atomic statement, so "first 10" can never become 11) and take the free part off the price.
+  let gwClaim = null; const fullPrice = price;
+  if (gw && gw.cands && gw.cands.length) {
+    for (const c of gw.cands) { if (await gwReserve(env, c, user.id, txId, gw)) { gwClaim = c; break; } }
+    if (gwClaim) price = money(Math.max(0, fullPrice - gwClaim.discount));
+  }
+  if (gw && gw.want && !gwClaim) return json({ error: 'The giveaway has just ended, so the normal price applies. Please check the price and confirm again.', code: 'giveaway_gone' }, 409);
+  const gwOut = gwClaim ? { giveaway: { name: gwClaim.name, discount: gwClaim.discount } } : {};
   // The same purchase again within 10 seconds (double tap), or while the same one is still waiting for the provider, is refused:
   // the customer must check the first one's result before paying again. The check and the charge happen in ONE database step.
   const dkey = b64u(await crypto.subtle.digest('SHA-256', enc(JSON.stringify([user.id, type, price, kind, params, quantity]))));
   const DUP = "NOT EXISTS (SELECT 1 FROM transactions WHERE user_id=? AND json_extract(metadata,'$.dkey')=? AND ((status='pending' AND created_at >= datetime('now','-30 minutes')) OR (status IN ('pending','successful') AND created_at >= datetime('now','-10 seconds'))))";
   const r = await env.DB.batch([
     env.DB.prepare(`UPDATE profiles SET balance_ngn=balance_ngn-? WHERE id=? AND balance_ngn>=? AND is_banned=0 AND ${DUP}`).bind(price, user.id, price, user.id, dkey),
-    env.DB.prepare("INSERT INTO transactions(id,user_id,type,label,amount,direction,status,metadata) SELECT ?,?,?,?,?,'out','pending',? WHERE changes() > 0").bind(txId, user.id, type, label, price, JSON.stringify({ cost: money(cost), catalog_cost: money(cost), kind, provider: providerFor(env, kind), item: String(label).split(' \u2192 ')[0].slice(0, 80), dkey, ...(pk ? { pk } : {}), ...(quantity > 1 ? { qty: quantity } : {}) })),
+    env.DB.prepare("INSERT INTO transactions(id,user_id,type,label,amount,direction,status,metadata) SELECT ?,?,?,?,?,'out','pending',? WHERE changes() > 0").bind(txId, user.id, type, label, price, JSON.stringify({ cost: money(cost), catalog_cost: money(cost), kind, provider: providerFor(env, kind), item: String(label).split(' \u2192 ')[0].slice(0, 80), dkey, ...(pk ? { pk } : {}), ...(quantity > 1 ? { qty: quantity } : {}), ...(gwClaim ? { giveaway: gwClaim.id, gw_discount: gwClaim.discount, full_price: fullPrice } : {}) })),
   ]);
   if (r[0].meta.changes !== 1) {
+    if (gwClaim) await gwRelease(env, txId);
     const dup = await env.DB.prepare(`SELECT 1 x FROM transactions WHERE user_id=? AND json_extract(metadata,'$.dkey')=? AND ((status='pending' AND created_at >= datetime('now','-30 minutes')) OR (status IN ('pending','successful') AND created_at >= datetime('now','-10 seconds')))`).bind(user.id, dkey).first();
     if (dup) return json({ error: 'You just made this same purchase. Please check your transaction history before trying again.', code: 'duplicate' }, 409);
     return fail('Insufficient balance. Please fund your wallet.');
@@ -815,13 +829,13 @@ async function purchase(env, user, { pin, type, label, price, cost, kind, params
     if (providerFor(env, kind) === 'vendpower') { const ph = (await env.DB.prepare('SELECT phone FROM profiles WHERE id=?').bind(user.id).first())?.phone; if (validPhone(ph)) params = { ...params, customerPhone: String(ph).startsWith('234') ? '0' + String(ph).slice(3) : String(ph) }; }
     res = await runProvider(env, kind, { ...params, quantity, requestRef: txId });
   }
-  catch (e) { console.error('provider error', e); await logError(env, { code: 'provider_unknown', service: kind, txRef: txId, userId: user.id, detail: e?.message }); return json({ data: { pending: true, id: txId, message: PENDING_MSG } }); } // stays pending; webhook/cron resolves it
-  if (res.pending) { if (res.ref) await env.DB.prepare('UPDATE transactions SET provider_ref=? WHERE id=? AND provider_ref IS NULL').bind(String(res.ref).slice(0, 80), txId).run().catch(() => {}); return json({ data: { pending: true, id: txId, message: PENDING_MSG } }); }
+  catch (e) { console.error('provider error', e); await logError(env, { code: 'provider_unknown', service: kind, txRef: txId, userId: user.id, detail: e?.message }); return json({ data: { pending: true, id: txId, message: PENDING_MSG, ...gwOut } }); } // stays pending; webhook/cron resolves it
+  if (res.pending) { if (res.ref) await env.DB.prepare('UPDATE transactions SET provider_ref=? WHERE id=? AND provider_ref IS NULL').bind(String(res.ref).slice(0, 80), txId).run().catch(() => {}); return json({ data: { pending: true, id: txId, message: PENDING_MSG, ...gwOut } }); }
   if (res.ok) {
     const ref = res.pins ? JSON.stringify(res.pins) : (res.token ? `Token: ${res.token}${res.units ? ' \u00b7 ' + res.units + ' units' : ''}` : (res.ref || null));
     await settlePurchase(env, txId, 'success', { ref });
     await recordRealCost(env, txId, res.cost);
-    return json({ data: { ok: true, id: txId, token: res.token || null, units: res.units || null } });
+    return json({ data: { ok: true, id: txId, token: res.token || null, units: res.units || null, ...gwOut } });
   }
   await settlePurchase(env, txId, 'failed');
   await logError(env, { code: 'provider_failed', service: kind, txRef: txId, userId: user.id, detail: res.detail || res.error });
@@ -875,7 +889,20 @@ const FUNCTIONS = {
     const plan = getDataPlans(env, !!user.is_agent).find((p) => p.network === net && p.code === String(x.planCode));
     if (!plan) return fail('That data plan is not available. Please refresh and choose again.');
     if (!validPhone(x.phone)) return fail('Enter a valid phone number.');
-    return purchase(env, user, { pin: x.pin, type: 'data', label: `${plan.size} ${net.toUpperCase()} data → ${x.phone}`, price: plan.price, cost: plan.cost, kind: 'data', pk: `data|${net}|${plan.code}`, params: { network: net, phone: x.phone, planCode: plan.code, maxCost: plan.cost } });
+    const cands = await gwCandidates(env, user, plan, x.phone);
+    return purchase(env, user, { pin: x.pin, type: 'data', label: `${plan.size} ${net.toUpperCase()} data → ${x.phone}`, price: plan.price, cost: plan.cost, kind: 'data', pk: `data|${net}|${plan.code}`, params: { network: net, phone: x.phone, planCode: plan.code, maxCost: plan.cost }, gw: { cands, want: String(x.giveaway || ''), phone: x.phone, net, code: plan.code, size: plan.size } });
+  },
+  async 'get-giveaway-quote'(x, env, user) {   // what this customer would pay for this plan right now (nothing is reserved)
+    const net = String(x.network || '').toLowerCase(), plan = getDataPlans(env, !!user.is_agent).find((p) => p.network === net && p.code === String(x.planCode));
+    if (!plan) return json({ eligible: false });
+    const c = (await gwCandidates(env, user, plan, x.phone || ''))[0];
+    return c ? json({ eligible: true, id: c.id, name: c.name, discount: c.discount, price: plan.price, pay: money(Math.max(0, plan.price - c.discount)), left: c.left }) : json({ eligible: false });
+  },
+  async 'get-giveaways'(x, env) {   // the running giveaways, for the notice on the data page
+    try {
+      const d = thToday(), rows = (await env.DB.prepare("SELECT g.id,g.name,g.free_mb,g.max_winners,g.end_date,(SELECT COUNT(*) FROM giveaway_claims c WHERE c.giveaway_id=g.id AND c.status IN ('reserved','won')) used FROM giveaways g WHERE g.enabled=1 AND g.start_date<=? AND g.end_date>=? ORDER BY g.created_at DESC LIMIT 5").bind(d, d).all()).results;
+      return json({ items: rows.filter((r) => r.used < r.max_winners).map((r) => ({ id: r.id, name: r.name, free_mb: r.free_mb, left: r.max_winners - r.used, ends: r.end_date })) });
+    } catch (e) { console.error('get-giveaways', e); return json({ items: [] }); }
   },
   async 'buy-airtime'(x, env, user) {
     const net = String(x.network || '').toLowerCase(), amt = money(x.amount);
@@ -3577,6 +3604,7 @@ FUNCTIONS['admin-manage-users'] = async (x, env, user) => {
       ops.push(log('resolve_transaction', t.user_id, `${t.id} -> ${ok ? 'successful' : 'failed (refunded)'}`));
       await db.batch(ops);
       if (t.direction === 'out') await txEvent(env, t.id, ok ? 'success' : 'fail');
+      await gwSettle(env, t.id, ok ? 'success' : 'failed');
       return json({ ok: true });
     }
     case 'price_alerts': {   // purchases of the last 30 days where Legitdataway charged a different price from catalog.js
@@ -4773,6 +4801,93 @@ function tgHelpers(env, origin) {
 }
 
 /* ----------------------------------------------------------------- ROUTER */
+
+/* ===================== GIVEAWAYS (e.g. "first 10 people who buy data get 1GB free") =====================
+   The free part is taken off the PRICE of an ordinary data purchase: the customer pays the rest. A slot is reserved with ONE atomic statement
+   (limits, budget and per-person checks are all inside it), and it is given back if the purchase fails. */
+const gwMb = (size) => { const m = /^\s*([\d.]+)\s*(TB|GB|MB|KB)\s*$/i.exec(String(size)); if (!m) return null; const n = parseFloat(m[1]); const u = m[2].toUpperCase(); return Math.round(n * (u === 'TB' ? 1048576 : u === 'GB' ? 1024 : u === 'MB' ? 1 : 1 / 1024)) || null; };
+const GW_USED = "c.status IN ('reserved','won')";
+// every rule in ONE place; used for the quote (SELECT) and for the reservation (INSERT ... SELECT). Binds: today, today, discount, userId, phone
+const GW_RULES = `g.enabled=1 AND g.start_date<=? AND g.end_date>=?
+  AND (SELECT COUNT(*) FROM giveaway_claims c WHERE c.giveaway_id=g.id AND ${GW_USED}) < g.max_winners
+  AND (g.budget_ngn<=0 OR COALESCE((SELECT SUM(c.discount) FROM giveaway_claims c WHERE c.giveaway_id=g.id AND ${GW_USED}),0)+? <= g.budget_ngn+0.001)
+  AND (SELECT COUNT(*) FROM giveaway_claims c WHERE c.giveaway_id=g.id AND c.user_id=? AND ${GW_USED}) < g.per_user
+  AND (SELECT COUNT(*) FROM giveaway_claims c WHERE c.giveaway_id=g.id AND c.phone=? AND ${GW_USED}) < g.per_phone`;
+const csvHas = (csv, v) => { const l = String(csv || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean); return !l.length || l.includes(String(v).toLowerCase()); };
+async function gwCandidates(env, user, plan, phone) {
+  try {
+    const d = thToday(), rows = (await env.DB.prepare('SELECT * FROM giveaways WHERE enabled=1 AND start_date<=? AND end_date>=?').bind(d, d).all()).results; if (!rows.length) return [];
+    const mb = gwMb(plan.size), ph = normalizeNgNumber(phone || '') || ''; if (!mb) return [];
+    let created = null; const out = [];
+    for (const g of rows) {
+      if (!csvHas(g.networks, plan.network) || !csvHas(g.categories, plan.category)) continue;
+      if (g.new_user_days > 0) { if (created === null) created = Date.parse(String((await env.DB.prepare('SELECT created_at FROM profiles WHERE id=?').bind(user.id).first())?.created_at || '').replace(' ', 'T') + 'Z') || 0; if (Date.now() - created > g.new_user_days * 864e5) continue; }
+      let disc = money(plan.price * Math.min(1, g.free_mb / mb)); if (g.max_discount > 0) disc = Math.min(disc, g.max_discount); disc = Math.min(disc, plan.price); if (!(disc > 0)) continue;
+      const ok = await env.DB.prepare(`SELECT g.max_winners - (SELECT COUNT(*) FROM giveaway_claims c WHERE c.giveaway_id=g.id AND ${GW_USED}) AS slots_left FROM giveaways g WHERE g.id=? AND ${GW_RULES}`).bind(g.id, d, d, disc, user.id, ph || '-').first();
+      if (ok) out.push({ id: g.id, name: g.name, discount: disc, left: ok.slots_left });
+    }
+    return out.sort((a, b) => b.discount - a.discount);
+  } catch (e) { console.error('giveaway check', e); return []; }   // a giveaway problem must never stop an ordinary purchase
+}
+async function gwReserve(env, c, userId, txId, gw) {
+  try {
+    const d = thToday(), ph = normalizeNgNumber(gw.phone || '') || String(gw.phone || '');
+    const r = await env.DB.prepare(`INSERT INTO giveaway_claims(id,giveaway_id,user_id,tx_id,phone,network,plan_code,size,discount,status) SELECT ?,g.id,?,?,?,?,?,?,?,'reserved' FROM giveaways g WHERE g.id=? AND ${GW_RULES}`)
+      .bind(uid(), userId, txId, ph, gw.net || '', String(gw.code || ''), String(gw.size || ''), c.discount, c.id, d, d, c.discount, userId, ph).run();
+    return r.meta.changes === 1;
+  } catch (e) { console.error('giveaway reserve', e); return false; }
+}
+async function gwRelease(env, txId) { try { await env.DB.prepare("UPDATE giveaway_claims SET status='released', updated_at=CURRENT_TIMESTAMP WHERE tx_id=? AND status='reserved'").bind(txId).run(); } catch (e) { console.error('giveaway release', e); } }
+async function gwSettle(env, txId, outcome) {
+  try {
+    if (outcome !== 'success') return gwRelease(env, txId);
+    const r = await env.DB.prepare("UPDATE giveaway_claims SET status='won', updated_at=CURRENT_TIMESTAMP WHERE tx_id=? AND status='reserved'").bind(txId).run();
+    if (r.meta.changes !== 1) return;
+    const c = await env.DB.prepare('SELECT c.user_id,c.discount,c.size,g.name FROM giveaway_claims c JOIN giveaways g ON g.id=c.giveaway_id WHERE c.tx_id=?').bind(txId).first();
+    if (c) await notify(env, c.user_id, '🎁 Giveaway winner!', `${c.name}: you saved ₦${Number(c.discount).toLocaleString('en-NG', { maximumFractionDigits: 2 })} on your ${c.size} data. Enjoy!`, { sound: 'cash', event_id: 'gw:' + txId });
+  } catch (e) { console.error('giveaway settle', e); }
+}
+FUNCTIONS['admin-giveaways'] = async (x, env, user) => {
+  if (!user.is_admin) return fail('Admin permission required.', 403);
+  const a = String(x.action || ''), today = thToday();
+  const stats = "(SELECT COUNT(*) FROM giveaway_claims c WHERE c.giveaway_id=g.id AND c.status IN ('reserved','won')) used, (SELECT COUNT(*) FROM giveaway_claims c WHERE c.giveaway_id=g.id AND c.status='won') won, COALESCE((SELECT SUM(c.discount) FROM giveaway_claims c WHERE c.giveaway_id=g.id AND c.status IN ('reserved','won')),0) spent";
+  if (a === 'list') {
+    const rows = (await env.DB.prepare(`SELECT g.*, ${stats} FROM giveaways g ORDER BY g.start_date DESC, g.created_at DESC LIMIT 60`).all()).results;
+    const cats = [...new Set(getDataPlans(env, false).map((p) => p.category))];
+    return json({ today, cats, nets: NETS, items: rows.map((r) => ({ ...r, enabled: !!r.enabled, state: !r.enabled ? 'off' : r.end_date < today ? 'ended' : r.start_date > today ? 'scheduled' : r.used >= r.max_winners || (r.budget_ngn > 0 && r.spent >= r.budget_ngn - 0.001) ? 'full' : 'live' })) });
+  }
+  if (a === 'winners') {
+    const rows = (await env.DB.prepare("SELECT c.status,c.discount,c.size,c.network,c.phone,c.created_at,p.username FROM giveaway_claims c JOIN profiles p ON p.id=c.user_id WHERE c.giveaway_id=? AND c.status IN ('reserved','won') ORDER BY c.created_at LIMIT 500").bind(String(x.id || '')).all()).results;
+    return json({ items: rows.map((r) => ({ ...r, phone: String(r.phone).replace(/^(\d{4})\d+(\d{3})$/, '$1****$2') })) });
+  }
+  if (a === 'delete') {
+    const g = await env.DB.prepare("SELECT id,(SELECT COUNT(*) FROM giveaway_claims c WHERE c.giveaway_id=giveaways.id AND c.status IN ('reserved','won')) used FROM giveaways WHERE id=?").bind(String(x.id || '')).first();
+    if (!g) return fail('That giveaway does not exist.', 404); if (g.used > 0) return fail('This giveaway already has winners, so it cannot be deleted. Switch it off instead.');
+    await env.DB.batch([env.DB.prepare('DELETE FROM giveaway_claims WHERE giveaway_id=?').bind(g.id), env.DB.prepare('DELETE FROM giveaways WHERE id=?').bind(g.id), env.DB.prepare('INSERT INTO admin_log(id,admin_id,action,target_id) VALUES(?,?,?,?)').bind(uid(), user.id, 'giveaway_delete', g.id)]);
+    return json({ ok: true });
+  }
+  if (a === 'save') {
+    const t = (v, n) => String(v ?? '').replace(/[\u0000-\u001f<>]/g, ' ').trim().slice(0, n), num = (v, lo, hi, d) => { const n = Number(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : d; };
+    const name = t(x.name, 40); if (!name) return fail('Give this giveaway a name.');
+    const dt = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v)) && !Number.isNaN(Date.parse(v + 'T00:00:00Z')) ? String(v) : '';
+    const start = dt(x.start_date), end = dt(x.end_date); if (!start || !end) return fail('Choose the first and last day.'); if (end < start) return fail('The last day cannot be before the first day.');
+    const winners = Math.floor(num(x.max_winners, 0, 100000, 0)); if (winners < 1) return fail('How many people can win? (at least 1)');
+    const freeMb = Math.round(num(x.free_gb, 0, 1000, 0) * 1024); if (freeMb < 10) return fail('How much data is free? (for example 1 GB)');
+    const nets = [...new Set((Array.isArray(x.networks) ? x.networks : []).map((n) => String(n).toLowerCase()).filter((n) => NETS.includes(n)))];
+    const cats = [...new Set((Array.isArray(x.categories) ? x.categories : []).map((c) => t(c, 30)).filter(Boolean))].slice(0, 8);
+    const old = x.id ? await env.DB.prepare('SELECT id FROM giveaways WHERE id=?').bind(String(x.id)).first() : null; if (x.id && !old) return fail('That giveaway does not exist.', 404);
+    if (!old && (await env.DB.prepare('SELECT COUNT(*) n FROM giveaways').first()).n >= 60) return fail('Too many giveaways. Delete old ones first.');
+    const id = old ? old.id : uid(), enabled = x.enabled === false || x.enabled === 0 ? 0 : 1;
+    const vals = [name, enabled, start, end, winners, freeMb, nets.join(','), cats.join(','), Math.floor(num(x.new_user_days, 0, 365, 0)), money(num(x.budget_ngn, 0, 1e7, 0)), money(num(x.max_discount, 0, 1e6, 0)), Math.floor(num(x.per_user, 1, 20, 1)), Math.floor(num(x.per_phone, 1, 20, 1))];
+    await env.DB.batch([old
+      ? env.DB.prepare('UPDATE giveaways SET name=?,enabled=?,start_date=?,end_date=?,max_winners=?,free_mb=?,networks=?,categories=?,new_user_days=?,budget_ngn=?,max_discount=?,per_user=?,per_phone=?,updated_at=CURRENT_TIMESTAMP WHERE id=?').bind(...vals, id)
+      : env.DB.prepare('INSERT INTO giveaways(name,enabled,start_date,end_date,max_winners,free_mb,networks,categories,new_user_days,budget_ngn,max_discount,per_user,per_phone,id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)').bind(...vals, id),
+      env.DB.prepare('INSERT INTO admin_log(id,admin_id,action,target_id,detail) VALUES(?,?,?,?,?)').bind(uid(), user.id, 'giveaway_save', id, name)]);
+    return json({ ok: true, id });
+  }
+  return fail('Unknown action.');
+};
+
 
 /* ===================== SEASONAL THEMES (Christmas, New Year, Ramadan, Sallah...) =====================
    The admin builds "seasons" with a date range. While today (Nigeria time) is inside a season that is switched on, the login

@@ -24,6 +24,7 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS theme_files (key TEXT PRIMARY KEY, mime TEXT NOT NULL, b64 TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
   `CREATE TABLE IF NOT EXISTS home_layout (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
   `CREATE TABLE IF NOT EXISTS giveaways (id TEXT PRIMARY KEY, name TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, start_date TEXT NOT NULL, end_date TEXT NOT NULL, max_winners INTEGER NOT NULL, free_mb INTEGER NOT NULL DEFAULT 1024, networks TEXT NOT NULL DEFAULT '', categories TEXT NOT NULL DEFAULT '', new_user_days INTEGER NOT NULL DEFAULT 0, budget_ngn REAL NOT NULL DEFAULT 0, max_discount REAL NOT NULL DEFAULT 0, per_user INTEGER NOT NULL DEFAULT 1, per_phone INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
+  `CREATE TABLE IF NOT EXISTS giveaway_users (giveaway_id TEXT NOT NULL, user_id TEXT NOT NULL, added_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (giveaway_id, user_id))`,
   `CREATE TABLE IF NOT EXISTS giveaway_claims (id TEXT PRIMARY KEY, giveaway_id TEXT NOT NULL, user_id TEXT NOT NULL, tx_id TEXT NOT NULL UNIQUE, phone TEXT NOT NULL, network TEXT, plan_code TEXT, size TEXT, discount REAL NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'reserved', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
   `CREATE INDEX IF NOT EXISTS idx_gwc_g ON giveaway_claims(giveaway_id, status)`,
   `CREATE INDEX IF NOT EXISTS idx_gwc_u ON giveaway_claims(giveaway_id, user_id)`,
@@ -87,6 +88,7 @@ const SCHEMA = [
 // For databases created by the older worker: add columns that are missing.
 const MIGRATIONS = [
   `ALTER TABLE profiles ADD COLUMN is_agent INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE giveaways ADD COLUMN only_users INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE data_rules ADD COLUMN agent_pct REAL`,
   `ALTER TABLE referrals ADD COLUMN deposit_amount REAL`, `ALTER TABLE referrals ADD COLUMN deposit_ref TEXT`, `ALTER TABLE referrals ADD COLUMN deposit_at TEXT`,
   `ALTER TABLE referrals ADD COLUMN reason TEXT`, `ALTER TABLE referrals ADD COLUMN flag TEXT`, `ALTER TABLE referrals ADD COLUMN rule_id TEXT`,
@@ -899,10 +901,11 @@ const FUNCTIONS = {
     const c = (await gwCandidates(env, user, plan, x.phone || ''))[0];
     return c ? json({ eligible: true, id: c.id, name: c.name, discount: c.discount, price: plan.price, pay: money(Math.max(0, plan.price - c.discount)), left: c.left }) : json({ eligible: false });
   },
-  async 'get-giveaways'(x, env) {   // the running giveaways, for the notice on the data page
+  async 'get-giveaways'(x, env, user) {   // the running giveaways, for the notice on the data page
     try {
-      const d = thToday(), rows = (await env.DB.prepare("SELECT g.id,g.name,g.free_mb,g.max_winners,g.end_date,(SELECT COUNT(*) FROM giveaway_claims c WHERE c.giveaway_id=g.id AND c.status IN ('reserved','won')) used FROM giveaways g WHERE g.enabled=1 AND g.start_date<=? AND g.end_date>=? ORDER BY g.created_at DESC LIMIT 5").bind(d, d).all()).results;
-      return json({ items: rows.filter((r) => r.used < r.max_winners).map((r) => ({ id: r.id, name: r.name, free_mb: r.free_mb, left: r.max_winners - r.used, ends: r.end_date })) });
+      const d = thToday(), rows = (await env.DB.prepare("SELECT g.id,g.name,g.free_mb,g.max_winners,g.end_date,g.only_users,(SELECT COUNT(*) FROM giveaway_claims c WHERE c.giveaway_id=g.id AND c.status IN ('reserved','won')) used FROM giveaways g WHERE g.enabled=1 AND g.start_date<=? AND g.end_date>=? ORDER BY g.created_at DESC LIMIT 5").bind(d, d).all()).results;
+      const mine = new Set(user ? (await env.DB.prepare('SELECT giveaway_id FROM giveaway_users WHERE user_id=?').bind(user.id).all()).results.map((r) => r.giveaway_id) : []);
+      return json({ items: rows.filter((r) => r.used < r.max_winners && (!r.only_users || mine.has(r.id))).map((r) => ({ id: r.id, name: r.name, free_mb: r.free_mb, left: r.max_winners - r.used, ends: r.end_date })) });
     } catch (e) { console.error('get-giveaways', e); return json({ items: [] }); }
   },
   async 'buy-airtime'(x, env, user) {
@@ -4840,6 +4843,7 @@ async function gwCandidates(env, user, plan, phone) {
     let created = null; const out = [];
     for (const g of rows) {
       if (!csvHas(g.networks, plan.network) || !csvHas(g.categories, plan.category)) continue;
+      if (g.only_users && !(await env.DB.prepare('SELECT 1 x FROM giveaway_users WHERE giveaway_id=? AND user_id=?').bind(g.id, user.id).first())) continue;   // chosen people only
       if (g.new_user_days > 0) { if (created === null) created = Date.parse(String((await env.DB.prepare('SELECT created_at FROM profiles WHERE id=?').bind(user.id).first())?.created_at || '').replace(' ', 'T') + 'Z') || 0; if (Date.now() - created > g.new_user_days * 864e5) continue; }
       let disc = money(plan.price * Math.min(1, g.free_mb / mb)); if (g.max_discount > 0) disc = Math.min(disc, g.max_discount); disc = Math.min(disc, plan.price); if (!(disc > 0)) continue;
       const ok = await env.DB.prepare(`SELECT g.max_winners - (SELECT COUNT(*) FROM giveaway_claims c WHERE c.giveaway_id=g.id AND ${GW_USED}) AS slots_left FROM giveaways g WHERE g.id=? AND ${GW_RULES}`).bind(g.id, d, d, disc, user.id, ph || '-').first();
@@ -4873,7 +4877,24 @@ FUNCTIONS['admin-giveaways'] = async (x, env, user) => {
   if (a === 'list') {
     const rows = (await env.DB.prepare(`SELECT g.*, ${stats} FROM giveaways g ORDER BY g.start_date DESC, g.created_at DESC LIMIT 60`).all()).results;
     const cats = [...new Set(getDataPlans(env, false).map((p) => p.category))];
-    return json({ today, cats, nets: NETS, items: rows.map((r) => ({ ...r, enabled: !!r.enabled, state: !r.enabled ? 'off' : r.end_date < today ? 'ended' : r.start_date > today ? 'scheduled' : r.used >= r.max_winners || (r.budget_ngn > 0 && r.spent >= r.budget_ngn - 0.001) ? 'full' : 'live' })) });
+    const mc = Object.fromEntries((await env.DB.prepare('SELECT giveaway_id g, COUNT(*) n FROM giveaway_users GROUP BY giveaway_id').all()).results.map((r) => [r.g, r.n]));
+    return json({ today, cats, nets: NETS, items: rows.map((r) => ({ ...r, only_users: !!r.only_users, members: mc[r.id] || 0, enabled: !!r.enabled, state: !r.enabled ? 'off' : r.end_date < today ? 'ended' : r.start_date > today ? 'scheduled' : r.used >= r.max_winners || (r.budget_ngn > 0 && r.spent >= r.budget_ngn - 0.001) ? 'full' : 'live' })) });
+  }
+  if (a === 'users') {
+    const rows = (await env.DB.prepare('SELECT p.id,p.username,p.full_name,p.phone,u.email FROM giveaway_users gu JOIN profiles p ON p.id=gu.user_id LEFT JOIN users u ON u.id=p.id WHERE gu.giveaway_id=? ORDER BY gu.added_at DESC LIMIT 500').bind(String(x.id || '')).all()).results;
+    return json({ items: rows });
+  }
+  if (a === 'add_user' || a === 'remove_user') {
+    const g = await env.DB.prepare('SELECT id FROM giveaways WHERE id=?').bind(String(x.id || '')).first(); if (!g) return fail('That giveaway does not exist.', 404);
+    if (a === 'remove_user') { await env.DB.prepare('DELETE FROM giveaway_users WHERE giveaway_id=? AND user_id=?').bind(g.id, String(x.user_id || '')).run(); return json({ ok: true }); }
+    const q = String(x.q || '').trim().toLowerCase().replace(/^@/, ''); if (q.length < 3) return fail('Type the username, email or phone number of the customer.');
+    const ph = normalizeNgNumber(q) || q;
+    const rows = (await env.DB.prepare('SELECT p.id,p.username,p.full_name FROM profiles p LEFT JOIN users u ON u.id=p.id WHERE lower(p.username)=? OR lower(u.email)=? OR p.phone=? OR p.phone=? LIMIT 3').bind(q, q, q, ph).all()).results;
+    if (!rows.length) return fail('No customer found with that username, email or phone number.', 404);
+    if (rows.length > 1) return fail('More than one customer matches. Use the username.');
+    if ((await env.DB.prepare('SELECT COUNT(*) n FROM giveaway_users WHERE giveaway_id=?').bind(g.id).first()).n >= 500) return fail('The list is full (500 people).');
+    await env.DB.prepare('INSERT OR IGNORE INTO giveaway_users(giveaway_id,user_id) VALUES(?,?)').bind(g.id, rows[0].id).run();
+    return json({ ok: true, user: rows[0] });
   }
   if (a === 'winners') {
     const rows = (await env.DB.prepare("SELECT c.status,c.discount,c.size,c.network,c.phone,c.created_at,p.username FROM giveaway_claims c JOIN profiles p ON p.id=c.user_id WHERE c.giveaway_id=? AND c.status IN ('reserved','won') ORDER BY c.created_at LIMIT 500").bind(String(x.id || '')).all()).results;
@@ -4897,10 +4918,10 @@ FUNCTIONS['admin-giveaways'] = async (x, env, user) => {
     const old = x.id ? await env.DB.prepare('SELECT id FROM giveaways WHERE id=?').bind(String(x.id)).first() : null; if (x.id && !old) return fail('That giveaway does not exist.', 404);
     if (!old && (await env.DB.prepare('SELECT COUNT(*) n FROM giveaways').first()).n >= 60) return fail('Too many giveaways. Delete old ones first.');
     const id = old ? old.id : uid(), enabled = x.enabled === false || x.enabled === 0 ? 0 : 1;
-    const vals = [name, enabled, start, end, winners, freeMb, nets.join(','), cats.join(','), Math.floor(num(x.new_user_days, 0, 365, 0)), money(num(x.budget_ngn, 0, 1e7, 0)), money(num(x.max_discount, 0, 1e6, 0)), Math.floor(num(x.per_user, 1, 20, 1)), Math.floor(num(x.per_phone, 1, 20, 1))];
+    const vals = [name, enabled, start, end, winners, freeMb, nets.join(','), cats.join(','), Math.floor(num(x.new_user_days, 0, 365, 0)), money(num(x.budget_ngn, 0, 1e7, 0)), money(num(x.max_discount, 0, 1e6, 0)), Math.floor(num(x.per_user, 1, 20, 1)), Math.floor(num(x.per_phone, 1, 20, 1)), x.only_users === true || x.only_users === 1 ? 1 : 0];
     await env.DB.batch([old
-      ? env.DB.prepare('UPDATE giveaways SET name=?,enabled=?,start_date=?,end_date=?,max_winners=?,free_mb=?,networks=?,categories=?,new_user_days=?,budget_ngn=?,max_discount=?,per_user=?,per_phone=?,updated_at=CURRENT_TIMESTAMP WHERE id=?').bind(...vals, id)
-      : env.DB.prepare('INSERT INTO giveaways(name,enabled,start_date,end_date,max_winners,free_mb,networks,categories,new_user_days,budget_ngn,max_discount,per_user,per_phone,id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)').bind(...vals, id),
+      ? env.DB.prepare('UPDATE giveaways SET name=?,enabled=?,start_date=?,end_date=?,max_winners=?,free_mb=?,networks=?,categories=?,new_user_days=?,budget_ngn=?,max_discount=?,per_user=?,per_phone=?,only_users=?,updated_at=CURRENT_TIMESTAMP WHERE id=?').bind(...vals, id)
+      : env.DB.prepare('INSERT INTO giveaways(name,enabled,start_date,end_date,max_winners,free_mb,networks,categories,new_user_days,budget_ngn,max_discount,per_user,per_phone,only_users,id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').bind(...vals, id),
       env.DB.prepare('INSERT INTO admin_log(id,admin_id,action,target_id,detail) VALUES(?,?,?,?,?)').bind(uid(), user.id, 'giveaway_save', id, name)]);
     return json({ ok: true, id });
   }

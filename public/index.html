@@ -4459,13 +4459,15 @@ async function checkUnreadNotifications() {
     if (d.customer && (d.customer.username || d.customer.name)) R.push(['Customer', (d.customer.name || '') + (d.customer.username ? ' (@' + d.customer.username + ')' : '')]);
     R.push(['Receipt hash', d.hash]); return R;
   }
+  let LOGO = null;   // the app logo as a small JPEG, prepared once so the PDF can carry it
+  (function prepLogo() { const im = new Image(); im.onload = () => { try { const cv = document.createElement('canvas'); cv.width = cv.height = 256; const g = cv.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, 256, 256); g.drawImage(im, 0, 0, 256, 256); LOGO = { w: 256, h: 256, bin: atob(cv.toDataURL('image/jpeg', 0.92).split(',')[1]) }; } catch {} }; im.src = '/icon-192.png'; })();
   function buildReceiptPdf(d) {
     const W = 595, H = 842, c = [], Y = (y) => (H - y).toFixed(1);
     const rect = (x, y, w, h, hex) => c.push(`${rgb(hex)} rg ${x} ${(H - y - h).toFixed(1)} ${w} ${h} re f`);
     const text = (x, y, size, s, bold, hex) => c.push(`BT /${bold ? 'F2' : 'F1'} ${size} Tf ${rgb(hex || '#141a2b')} rg ${x} ${Y(y)} Td (${pdfEsc(s)}) Tj ET`);
     const col = { successful: '#119a55', pending: '#c27800', failed: '#d6303a', refunded: '#1f4fe0' }[d.status] || '#5b6b8c', label = (ST[d.status] || ST.pending)[0].toUpperCase();
     rect(0, 0, W, 124, '#1e35a8'); rect(0, 124, W, 6, '#3b82ff');
-    rect(40, 34, 58, 58, '#ffffff'); text(57, 77, 40, 'U', true, '#1e35a8');
+    if (LOGO) c.push(`q 58 0 0 58 40 ${(H - 34 - 58).toFixed(1)} cm /Im1 Do Q`); else { rect(40, 34, 58, 58, '#ffffff'); text(57, 77, 40, 'U', true, '#1e35a8'); }
     text(114, 62, 26, 'UMARSHOYI-SUB', true, '#ffffff'); text(114, 86, 12, 'Transaction Receipt', false, '#dbe6ff');
     rect(W - 40 - 128, 44, 128, 34, col); text(W - 40 - 128 + 64 - label.length * 4.1, 66, 13, label, true, '#ffffff');
     text(40, 176, 30, (d.direction === 'in' ? '+ ' : '- ') + NGN(d.amount), true, '#1e35a8');
@@ -4483,13 +4485,15 @@ async function checkUnreadNotifications() {
     text(40, 830, 8.5, 'A receipt is only proof of payment when the status above is SUCCESSFUL.', false, '#5f6f9a');
     const content = c.join('\n'), o = [];
     o[1] = '<< /Type /Catalog /Pages 2 0 R >>'; o[2] = '<< /Type /Pages /Kids [3 0 R] /Count 1 >>';
-    o[3] = `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>`;
+    o[3] = `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /Font << /F1 4 0 R /F2 5 0 R >>${LOGO ? ' /XObject << /Im1 7 0 R >>' : ''} >> /Contents 6 0 R >>`;
     o[4] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'; o[5] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>';
     o[6] = `<< /Length ${content.length} >>\nstream\n${content}\nendstream`;
-    let pdf = '%PDF-1.4\n'; const off = [];
-    for (let i = 1; i <= 6; i++) { off[i] = pdf.length; pdf += `${i} 0 obj\n${o[i]}\nendobj\n`; }
-    const x = pdf.length; pdf += 'xref\n0 7\n0000000000 65535 f \n' + off.slice(1).map((n) => String(n).padStart(10, '0') + ' 00000 n \n').join('') + `trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n${x}\n%%EOF`;
-    return pdf;
+    const N_OBJ = LOGO ? 7 : 6; if (LOGO) o[7] = `<< /Type /XObject /Subtype /Image /Width ${LOGO.w} /Height ${LOGO.h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${LOGO.bin.length} >>\nstream\n${LOGO.bin}\nendstream`;
+    let pdf = '%PDF-1.4\n'; const off = [];   // every character is one byte (the picture is kept as a byte string)
+    for (let i = 1; i <= N_OBJ; i++) { off[i] = pdf.length; pdf += `${i} 0 obj\n${o[i]}\nendobj\n`; }
+    const x = pdf.length; pdf += `xref\n0 ${N_OBJ + 1}\n0000000000 65535 f \n` + off.slice(1).map((n) => String(n).padStart(10, '0') + ' 00000 n \n').join('') + `trailer\n<< /Size ${N_OBJ + 1} /Root 1 0 R >>\nstartxref\n${x}\n%%EOF`;
+    const bytes = new Uint8Array(pdf.length); for (let i = 0; i < pdf.length; i++) bytes[i] = pdf.charCodeAt(i) & 255;
+    return bytes;
   }
   const pdfName = (d) => 'UMARSHOYI-Receipt-' + d.id.slice(0, 8).toUpperCase() + '.pdf';
   function downloadPdf() {
@@ -6602,6 +6606,11 @@ window.UMSound = (function () {
       <div class="gwf-row"><div><label class="gwf-l">New users only (days since signup, 0 = everyone)</label><input class="gwf-in" id="gwfNew" type="number" min="0" value="0"></div><div><label class="gwf-l">Most you give one winner (₦, 0 = no limit)</label><input class="gwf-in" id="gwfMax" type="number" min="0" value="0"></div></div>
       <div class="gwf-row"><div><label class="gwf-l">Total budget (₦, 0 = no limit)</label><input class="gwf-in" id="gwfBud" type="number" min="0" value="0"></div><div><label class="gwf-l">Wins per account</label><input class="gwf-in" id="gwfPu" type="number" min="1" value="1"></div></div>
       <label class="gwf-l">Wins per phone number</label><input class="gwf-in" id="gwfPp" type="number" min="1" value="1">
+      <div style="display:flex;align-items:center;gap:10px;margin-top:14px;"><label class="toggle-switch"><input type="checkbox" id="gwfOnly"><span class="toggle-slider"></span></label><span class="sub" style="margin:0;">Chosen people only (only the customers you add below can win)</span></div>
+      <div id="gwfMem" style="display:none;margin-top:10px;padding:12px;border:1px dashed var(--line);border-radius:14px;">
+        <div class="sub" style="font-size:12px;margin:0 0 8px;">Add a customer by username, email or phone number.</div>
+        <div style="display:flex;gap:8px;"><input class="gwf-in" id="gwfMq" placeholder="username, email or phone" autocomplete="off" autocapitalize="off"><button class="btn-sm" style="background:var(--blue-1);white-space:nowrap;" id="gwfMadd">Add</button></div>
+        <div id="gwfMlist" style="margin-top:10px;"></div></div>
       <div style="display:flex;align-items:center;gap:10px;margin-top:14px;"><label class="toggle-switch"><input type="checkbox" id="gwfOn" checked><span class="toggle-slider"></span></label><span class="sub" style="margin:0;">Switched on</span></div>
       <div style="display:flex;gap:8px;margin-top:16px;flex-wrap:wrap;"><button class="btn-sm" style="background:var(--blue-1);flex:1;" id="gwfSave">Save</button><button class="btn-sm" style="background:var(--soft);color:var(--blue-1);flex:1;" id="gwfCancel">Cancel</button><button class="btn-sm" style="background:#e5484d;display:none;" id="gwfDel">Delete</button></div>
     </div></div>`);
@@ -6621,7 +6630,7 @@ window.UMSound = (function () {
     box.innerHTML = ITEMS.length ? ITEMS.map((g, i) => { const s = STATE[g.state] || STATE.off, pct = Math.min(100, Math.round(g.used / g.max_winners * 100));
       return `<div class="arow" style="cursor:default;"><div class="top"><span><b>${E(g.name)}</b></span><span style="color:${s[1]};font-weight:800;font-size:12px;">${s[0]}</span></div>
       <div class="sub" style="margin-top:4px;">${E(g.start_date)} → ${E(g.end_date)} · ${g.free_mb >= 1024 ? g.free_mb / 1024 + 'GB' : g.free_mb + 'MB'} free · ${E(g.networks || 'all networks')}</div>
-      <div class="sub" style="margin-top:2px;">Used ${g.used} of ${g.max_winners} · Spent ${N(g.spent)}${g.budget_ngn > 0 ? ' of ' + N(g.budget_ngn) : ''}</div><div class="gw-bar"><i style="width:${pct}%"></i></div>
+      <div class="sub" style="margin-top:2px;">Used ${g.used} of ${g.max_winners}${g.only_users ? ' · Chosen people: ' + g.members : ''} · Spent ${N(g.spent)}${g.budget_ngn > 0 ? ' of ' + N(g.budget_ngn) : ''}</div><div class="gw-bar"><i style="width:${pct}%"></i></div>
       <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;"><button class="btn-sm" style="background:var(--blue-1);" data-ed="${i}">Edit</button><button class="btn-sm" style="background:var(--soft);color:var(--blue-1);" data-wn="${i}">Winners</button><button class="btn-sm" style="background:var(--soft);color:var(--blue-1);" data-on="${i}">${g.enabled ? 'Switch off' : 'Switch on'}</button></div></div>`; }).join('')
       : '<div class="empty-note">No giveaways yet. Press “+ New giveaway”.</div>';
   }
@@ -6630,16 +6639,22 @@ window.UMSound = (function () {
   const today = () => new Date(Date.now() + 3600e3).toISOString().slice(0, 10), plus = (n) => new Date(Date.now() + 3600e3 + n * 864e5).toISOString().slice(0, 10);
   function fill(g) {
     $('gwfName').value = g.name || ''; $('gwfStart').value = g.start_date || today(); $('gwfEnd').value = g.end_date || plus(7); $('gwfWin').value = g.max_winners || 10; $('gwfGb').value = g.free_mb ? g.free_mb / 1024 : 1;
-    $('gwfNew').value = g.new_user_days || 0; $('gwfMax').value = g.max_discount || 0; $('gwfBud').value = g.budget_ngn || 0; $('gwfPu').value = g.per_user || 1; $('gwfPp').value = g.per_phone || 1; $('gwfOn').checked = g.enabled !== false;
+    $('gwfNew').value = g.new_user_days || 0; $('gwfMax').value = g.max_discount || 0; $('gwfBud').value = g.budget_ngn || 0; $('gwfPu').value = g.per_user || 1; $('gwfPp').value = g.per_phone || 1; $('gwfOn').checked = g.enabled !== false; $('gwfOnly').checked = !!g.only_users; $('gwfMem').style.display = EID ? '' : 'none'; $('gwfMlist').innerHTML = ''; if (EID) memLoad();
     chk($('gwfNets'), META.nets, String(g.networks || '').split(',').filter(Boolean), (n) => n.toUpperCase()); chk($('gwfCats'), META.cats, String(g.categories || '').split(',').filter(Boolean));
   }
   const show = (v) => { $('gwListBox').style.display = v === 'list' ? '' : 'none'; $('gwForm').style.display = v === 'form' ? 'block' : 'none'; $('gwWin').style.display = v === 'win' ? 'block' : 'none'; };
+  async function memLoad() {
+    const r = await call({ action: 'users', id: EID }), box = $('gwfMlist'); if (!box) return;
+    box.innerHTML = r.errMsg ? '<div class="empty-note">' + E(r.errMsg) + '</div>' : r.data.items.length ? r.data.items.map((u) => `<div style="display:flex;align-items:center;gap:8px;padding:7px 0;border-bottom:1px solid var(--line);"><div style="flex:1;font-size:13px;"><b>@${E(u.username)}</b><div class="sub" style="margin:0;font-size:11.5px;">${E(u.full_name || '')} ${E(u.phone || '')}</div></div><button class="btn-sm" style="background:#e5484d;padding:6px 11px;" data-rm="${E(u.id)}">Remove</button></div>`).join('') : '<div class="sub" style="font-size:12px;">Nobody added yet. While the list is empty, nobody can win.</div>';
+  }
+  $('gwfMadd').onclick = async () => { const q = $('gwfMq').value.trim(); if (!q) return; setLoading('gwfMadd', true); const r = await call({ action: 'add_user', id: EID, q }); setLoading('gwfMadd', false, 'Add'); if (r.errMsg) { showToast(r.errMsg, 'error'); return; } $('gwfMq').value = ''; showToast('@' + r.data.user.username + ' added', 'success'); memLoad(); };
+  $('gwfMlist').addEventListener('click', async (e) => { const b = e.target.closest('[data-rm]'); if (!b) return; const r = await call({ action: 'remove_user', id: EID, user_id: b.dataset.rm }); if (r.errMsg) { showToast(r.errMsg, 'error'); return; } memLoad(); });
   $('gwNew').onclick = () => { EID = null; $('gwFTitle').textContent = 'New giveaway'; $('gwfDel').style.display = 'none'; fill({}); show('form'); };
   $('gwfCancel').onclick = () => show('list'); $('gwWinBack').onclick = () => show('list');
   $('gwfSave').onclick = async () => {
-    const b = { action: 'save', id: EID, name: $('gwfName').value, start_date: $('gwfStart').value, end_date: $('gwfEnd').value, max_winners: +$('gwfWin').value, free_gb: +$('gwfGb').value, networks: picked($('gwfNets')), categories: picked($('gwfCats')), new_user_days: +$('gwfNew').value, max_discount: +$('gwfMax').value, budget_ngn: +$('gwfBud').value, per_user: +$('gwfPu').value, per_phone: +$('gwfPp').value, enabled: $('gwfOn').checked };
-    setLoading('gwfSave', true); const r = await call(b); setLoading('gwfSave', false, 'Save');
-    if (r.errMsg) { showToast(r.errMsg, 'error'); return; } showToast('Giveaway saved', 'success'); show('list'); list();
+    const b = { action: 'save', id: EID, name: $('gwfName').value, start_date: $('gwfStart').value, end_date: $('gwfEnd').value, max_winners: +$('gwfWin').value, free_gb: +$('gwfGb').value, networks: picked($('gwfNets')), categories: picked($('gwfCats')), new_user_days: +$('gwfNew').value, max_discount: +$('gwfMax').value, budget_ngn: +$('gwfBud').value, per_user: +$('gwfPu').value, per_phone: +$('gwfPp').value, enabled: $('gwfOn').checked, only_users: $('gwfOnly').checked };
+    const wasNew = !EID; setLoading('gwfSave', true); const r = await call(b); setLoading('gwfSave', false, 'Save');
+    if (r.errMsg) { showToast(r.errMsg, 'error'); return; } showToast('Giveaway saved', 'success'); if (wasNew && b.only_users) { EID = r.data.id; $('gwFTitle').textContent = 'Add the chosen people'; $('gwfDel').style.display = ''; $('gwfMem').style.display = ''; memLoad(); showToast('Now add the people who can win', 'success'); list(); return; } show('list'); list();
   };
   $('gwfDel').onclick = async () => {
     if (!EID || !await UMAlert.ask('Delete this giveaway? This cannot be undone.')) return;
@@ -6650,7 +6665,7 @@ window.UMSound = (function () {
     if (ed) { const g = ITEMS[+ed.dataset.ed]; EID = g.id; $('gwFTitle').textContent = 'Edit giveaway'; $('gwfDel').style.display = g.used > 0 ? 'none' : ''; fill(g); show('form'); }
     if (wn) { const g = ITEMS[+wn.dataset.wn]; $('gwWinT').textContent = 'Winners: ' + g.name; $('gwWinList').innerHTML = '<div class="empty-note">Loading…</div>'; show('win'); const r = await call({ action: 'winners', id: g.id });
       $('gwWinList').innerHTML = r.errMsg ? '<div class="empty-note">' + E(r.errMsg) + '</div>' : r.data.items.length ? r.data.items.map((w) => `<div class="arow" style="cursor:default;"><div class="top"><span><b>${E(w.username)}</b> · ${E(w.network.toUpperCase())} ${E(w.size)}</span><span>${N(w.discount)}</span></div><div class="sub">${E(w.phone)} · ${E(w.status === 'won' ? 'Delivered' : 'Waiting')} · ${E(String(w.created_at).slice(0, 16))}</div></div>`).join('') : '<div class="empty-note">No winners yet.</div>'; }
-    if (on) { const g = ITEMS[+on.dataset.on]; const r = await call({ action: 'save', id: g.id, ...g, free_gb: g.free_mb / 1024, networks: String(g.networks || '').split(',').filter(Boolean), categories: String(g.categories || '').split(',').filter(Boolean), enabled: !g.enabled }); if (r.errMsg) showToast(r.errMsg, 'error'); else { showToast(g.enabled ? 'Switched off' : 'Switched on', 'success'); list(); } }
+    if (on) { const g = ITEMS[+on.dataset.on]; const r = await call({ action: 'save', id: g.id, ...g, only_users: !!g.only_users, free_gb: g.free_mb / 1024, networks: String(g.networks || '').split(',').filter(Boolean), categories: String(g.categories || '').split(',').filter(Boolean), enabled: !g.enabled }); if (r.errMsg) showToast(r.errMsg, 'error'); else { showToast(g.enabled ? 'Switched off' : 'Switched on', 'success'); list(); } }
   });
 })();
 </script>
@@ -6682,17 +6697,20 @@ window.UMSound = (function () {
 
   /* ---------- branded loader (login + every purchase) ---------- */
   document.body.insertAdjacentHTML('beforeend', '<div id="umLoader" aria-live="polite" role="status"><div class="uml-box"><div class="uml-ring"><i></i><b></b><img src="/icon-192.png" alt=""></div><div class="uml-t">please wait <em>a moment</em></div></div></div>');
-  const LOAD_IDS = /^(loginBtn|registerBtn|purchaseBtn|cableBtn|electricityBtn|cardBtn|examBtn|smsBtn|xBtn|wdGoBtn|a2cConvertBtn|betBtn|fgBtn|vaConfirmBtn|changePinBtn|changePassBtn)$/;
-  let lt = null; const loader = $('umLoader');
+  const LOAD_IDS = /^(loginBtn|registerBtn|purchaseBtn|cableBtn|electricityBtn|cardBtn|examBtn|smsBtn|xBtn|wdGoBtn|a2cConvertBtn|a2cSendOtpBtn|a2cVerifyBtn|atcBankWithdrawBtn|betBtn|fgBtn|vaConfirmBtn|changePinBtn|changePassBtn|pvGo|pvPaid)$/;
+  let lt = null, btnOn = false, busy = 0; const loader = $('umLoader');
+  const paintLoader = () => loader.classList.toggle('on', btnOn || busy > 0);
   const _sl = setLoading;
   setLoading = function (id, on, label) {
     _sl(id, on, label);
     if (!LOAD_IDS.test(id)) return;
     clearTimeout(lt);
-    if (on) lt = setTimeout(() => loader.classList.add('on'), 250);   // quick actions never flash it
-    else loader.classList.remove('on');
+    if (on) lt = setTimeout(() => { btnOn = true; paintLoader(); }, 250);   // quick actions never flash it
+    else { btnOn = false; paintLoader(); }
   };
-  window.addEventListener('pageshow', () => loader.classList.remove('on'));
+  /* the "Processing…" box that appears while money is moving is now this same branded loader */
+  if (window.UMAlert) UMAlert.loading = function () { busy++; paintLoader(); let done = false; return () => { if (done) return; done = true; busy = Math.max(0, busy - 1); paintLoader(); }; };
+  window.addEventListener('pageshow', () => { btnOn = false; busy = 0; paintLoader(); });
 
   /* ---------- Betting page ---------- */
   const tpl = `<div class="page sv-pg" id="page-betting" data-sv="betting">

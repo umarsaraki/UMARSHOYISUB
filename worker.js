@@ -2,7 +2,7 @@
 // Auth, wallet, Flutterwave funding (+webhook, virtual account), purchases, OTP,
 // airtime-to-cash withdrawals and admin tools. The VTU provider lives in provider.js.
 import { handleTelegram, tgPush, tgAdmin } from './telegram.js';
-import { vp, vpTxStatus, vpDisco, VP_PRODUCTS, providerFor, providerOn, providerToken, providerReady, discoAvailable, ea, eaQuery, EA_PRODUCTS, EA_OTHER, EA_DISCOS, runProvider, sendSms, convertAirtimeToCash, getDataPlans, getCablePlans, dataRule, dataPriceOf, profitCfg, effDataBundles, effCablePlans, effExamTypes, CABLE_PROVIDERS, verifySmartcard, verifyMeter, checkStatus, clearProviderCaches, priceOf, feeOf, publicCatalog, PROFIT_DEFAULTS } from './provider.js';
+import { bettingList, bettingFee, BETTING_MIN_FEE, vp, vpTxStatus, vpDisco, VP_PRODUCTS, providerFor, providerOn, providerToken, providerReady, discoAvailable, ea, eaQuery, EA_PRODUCTS, EA_OTHER, EA_DISCOS, runProvider, sendSms, convertAirtimeToCash, getDataPlans, getCablePlans, dataRule, dataPriceOf, profitCfg, effDataBundles, effCablePlans, effExamTypes, CABLE_PROVIDERS, verifySmartcard, verifyMeter, checkStatus, clearProviderCaches, priceOf, feeOf, publicCatalog, PROFIT_DEFAULTS } from './provider.js';
 import * as C from './catalog.js';
 
 /* ------------------------------------------------------------------ schema */
@@ -22,6 +22,7 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
   `CREATE TABLE IF NOT EXISTS themes (id TEXT PRIMARY KEY, name TEXT NOT NULL, preset TEXT, enabled INTEGER NOT NULL DEFAULT 1, start_date TEXT NOT NULL, end_date TEXT NOT NULL, greeting TEXT, greeting_ha TEXT, banner_title TEXT, banner_text TEXT, banner_btn TEXT, banner_link TEXT, banner_img TEXT, effect TEXT NOT NULL DEFAULT 'none', ornament TEXT NOT NULL DEFAULT 'none', avatar_deco TEXT NOT NULL DEFAULT 'none', accent TEXT NOT NULL DEFAULT '#1d4ed8', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
   `CREATE TABLE IF NOT EXISTS theme_files (key TEXT PRIMARY KEY, mime TEXT NOT NULL, b64 TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
+  `CREATE TABLE IF NOT EXISTS home_layout (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
   `CREATE TABLE IF NOT EXISTS giveaways (id TEXT PRIMARY KEY, name TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, start_date TEXT NOT NULL, end_date TEXT NOT NULL, max_winners INTEGER NOT NULL, free_mb INTEGER NOT NULL DEFAULT 1024, networks TEXT NOT NULL DEFAULT '', categories TEXT NOT NULL DEFAULT '', new_user_days INTEGER NOT NULL DEFAULT 0, budget_ngn REAL NOT NULL DEFAULT 0, max_discount REAL NOT NULL DEFAULT 0, per_user INTEGER NOT NULL DEFAULT 1, per_phone INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
   `CREATE TABLE IF NOT EXISTS giveaway_claims (id TEXT PRIMARY KEY, giveaway_id TEXT NOT NULL, user_id TEXT NOT NULL, tx_id TEXT NOT NULL UNIQUE, phone TEXT NOT NULL, network TEXT, plan_code TEXT, size TEXT, discount REAL NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'reserved', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
   `CREATE INDEX IF NOT EXISTS idx_gwc_g ON giveaway_claims(giveaway_id, status)`,
@@ -568,7 +569,7 @@ async function flutterwaveWebhook(req, env) {
 //   2. the request-id must be one of OUR unguessable transaction ids that is still "pending";
 //   3. only ever settles a purchase that is still pending (a second or conflicting callback changes nothing);
 //   4. every accepted callback is written to payment_events for you to audit.
-const WEBHOOK_TYPES = ['data', 'airtime', 'cable', 'electricity', 'exam', 'data-card', 'airtime-card', 'bulk-sms'];
+const WEBHOOK_TYPES = ['data', 'airtime', 'cable', 'electricity', 'exam', 'data-card', 'airtime-card', 'bulk-sms', 'betting'];
 const lgwSalt = async (env) => (await env.DB.prepare("SELECT value FROM app_settings WHERE key='lgw_webhook_salt'").first())?.value || '1';
 async function lgwWebhookKey(env) {
   const k = await crypto.subtle.importKey('raw', enc(String(env.AUTH_SECRET || '')), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
@@ -638,7 +639,7 @@ async function virtualAccount(req, env, user) {
 // Debit the wallet and record a pending transaction in ONE atomic step.
 // Then call the provider. Refund automatically if the provider refuses.
 // The transaction id is also the provider's request_ref (unique, used to look the purchase up later).
-const VTU_KINDS = ['data', 'airtime', 'cable', 'electricity', 'exam', 'data-card', 'airtime-card', 'bulk-sms'];
+const VTU_KINDS = ['data', 'airtime', 'cable', 'electricity', 'exam', 'data-card', 'airtime-card', 'bulk-sms', 'betting'];
 
 /* ------------------------------------------------------------------ REFERRAL PROGRAM (rules in D1, reward only after a VERIFIED deposit)
    A referral is only rewarded when the person invited makes a deposit that Flutterwave itself confirmed (settleFlutterwave
@@ -788,7 +789,7 @@ async function reconcileTx(env, t) {
 }
 async function reconcilePending(env) {
   await ensureSchema(env);
-  const rows = (await env.DB.prepare("SELECT id,created_at FROM transactions WHERE status='pending' AND type IN ('data','airtime','cable','electricity','exam') AND created_at < datetime('now','-90 seconds') ORDER BY created_at LIMIT 20").all()).results;
+  const rows = (await env.DB.prepare("SELECT id,created_at FROM transactions WHERE status='pending' AND type IN ('data','airtime','cable','electricity','exam','betting') AND created_at < datetime('now','-90 seconds') ORDER BY created_at LIMIT 20").all()).results;
   for (const t of rows) { try { await reconcileTx(env, t); } catch (e) { console.error('reconcile failed', t.id, e); } }
   await a2cReconcile(env).catch((e) => console.error('a2c reconcile failed', e));
   await pvWithdrawReconcile(env).catch((e) => console.error('pv withdraw reconcile failed', e));
@@ -796,7 +797,7 @@ async function reconcilePending(env) {
 
 const PENDING_MSG = 'Your request is being processed. Check Transaction History for the result. Please do not pay again.';
 async function purchase(env, user, { pin, type, label, price, cost, kind, params, quantity, pk, gw }) {
-  if (['data', 'airtime', 'cable', 'electricity', 'exam', 'data-card', 'airtime-card'].includes(kind) && !providerReady(env, kind)) return fail('This service is temporarily unavailable. Please try again later.', 503);   // provider switched off in Admin -> Providers
+  if (['data', 'airtime', 'cable', 'electricity', 'exam', 'data-card', 'airtime-card', 'betting'].includes(kind) && !providerReady(env, kind)) return fail('This service is temporarily unavailable. Please try again later.', 503);   // provider switched off in Admin -> Providers
   const pinErr = await verifyPin(env, user.id, pin);
   if (pinErr) return fail(pinErr);
   price = money(price);
@@ -880,7 +881,7 @@ const userPhone = async (env, id) => (await env.DB.prepare('SELECT phone FROM pr
 const qtyOf = (x, max) => { const q = Math.floor(Number(x)); return Number.isFinite(q) && q >= 1 && q <= max ? q : null; };
 
 const FUNCTIONS = {
-  async 'get-catalog'(x, env) { return json(publicCatalog(env)); },   // prices already include your profit; costs never leave the server
+  async 'get-catalog'(x, env) { return json({ ...publicCatalog(env), home: await homeLayout(env) }); },   // prices already include your profit; costs never leave the server
   async 'get-sabildata-plans'(x, env, user) {
     return json({ agent: !!(user && user.is_agent), plans: getDataPlans(env, !!(user && user.is_agent)).map((p) => ({ network: p.network.toUpperCase(), data_id: p.code, plan: p.category, size: p.size, validity: p.valid, price: p.price })) });
   },
@@ -950,6 +951,19 @@ const FUNCTIONS = {
     if (!(amt >= C.ELECTRICITY_MIN && amt <= C.ELECTRICITY_MAX)) return fail(`Amount must be between ₦${C.ELECTRICITY_MIN} and ₦${C.ELECTRICITY_MAX}.`);
     const fee = feeOf(env, 'electricity', amt);   // your service fee (Admin Panel -> Settings -> Profit)
     return purchase(env, user, { pin: x.pin, type: 'electricity', label: `${disco.name} ${type} → ${x.meterNumber}`, price: amt + fee, cost: amt * C.ELECTRICITY_COST_RATE, kind: 'electricity', params: { disco: disco.id, discoCode: disco.code, meterType: type, meterNumber: String(x.meterNumber), amount: amt } });
+  },
+  async 'get-betting'(x, env) {
+    const c = profitCfg(env, 'betting'), list = bettingList(env);
+    return json({ available: providerReady(env, 'betting') && list.length > 0, providers: list.map((b) => ({ key: b.key, name: b.name, min: b.min, max: Math.min(b.max, 1000000) })), fee_percent: c.pct, fee_fixed: c.fixed, min_fee: BETTING_MIN_FEE });
+  },
+  async 'buy-betting'(x, env, user) {
+    const b = bettingList(env).find((i) => i.key === String(x.provider || '').toLowerCase()), id = String(x.customerId || '').trim(), amt = money(x.amount);
+    if (!b) return fail('Select a betting company.');
+    if (!/^[A-Za-z0-9._@\-]{3,40}$/.test(id)) return fail('Enter your betting account ID (letters and numbers only).');
+    if (!(amt >= b.min && amt <= Math.min(b.max, 1000000))) return fail(`Amount must be between ₦${b.min} and ₦${Math.min(b.max, 1000000)} for ${b.name}.`);
+    if (amt !== Math.floor(amt)) return fail('Enter a whole-naira amount.');
+    const fee = bettingFee(env, amt), vpFee = Number(env.BETTING_COST_FEE != null && env.BETTING_COST_FEE !== '' ? env.BETTING_COST_FEE : 30) || 0;
+    return purchase(env, user, { pin: x.pin, type: 'betting', label: `${b.name} wallet → ${id}`, price: amt + fee, cost: amt + vpFee, kind: 'betting', pk: `betting|${b.key}|${id}|${amt}`, params: { bettingCode: b.code, customerId: id, amount: amt, provider: b.key } });
   },
   async 'get-sms-info'(x, env) {
     return json({ available: smsPrice(env) > 0, price: smsPrice(env), max_recipients: smsMax(env) });
@@ -2450,7 +2464,7 @@ const TXC_SERVICES = {
   data: ['Data Bundle', "t.type='data'"], airtime: ['Airtime', "t.type='airtime'"], a2c: ['Airtime to Cash', "t.type='airtime-to-cash'"],
   electricity: ['Electricity', "t.type='electricity'"], cable: ['Cable TV', "t.type='cable'"], exam: ['Exam PIN', "t.type='exam'"],
   recharge: ['Recharge Card', "t.type='airtime-card'"], datacard: ['Data Card', "t.type='data-card'"], bulksms: ['Bulk SMS', "t.type='bulk-sms'"],
-  exchange: ['Exchange', "t.type='exchange'"],
+  exchange: ['Exchange', "t.type='exchange'"], betting: ['Betting', "t.type='betting'"],
   fund: ['Wallet Funding', "t.type='fund'"], withdrawal: ['Withdrawals', "t.type='withdrawal'"], referral: ['Referral Earnings', "t.type='referral-bonus'"],
 };
 // refunded = the money went back to the customer: a failed outgoing payment (the app returns it in the same step that marks it failed),
@@ -3894,7 +3908,7 @@ const FAQ_SEED = [
 const SERVICES_SEED = [
   ['data', 'Data Bundle', 1], ['airtime', 'Airtime', 1], ['a2c', 'Airtime to Cash', 0], ['electricity', 'Electricity', 1], ['cable', 'Cable TV', 1],
   ['exam', 'Exam PIN', 0], ['recharge-card', 'Recharge Card', 0], ['data-card', 'Data Card', 0], ['bulk-sms', 'Bulk SMS', 0], ['exchange', 'Exchange', 1],
-  ['referral', 'Refer & Earn', 1], ['transactions', 'Transactions', 1],
+  ['referral', 'Refer & Earn', 1], ['transactions', 'Transactions', 1], ['betting', 'Betting', 1],
 ];
 async function seed(env) {
   if (await env.DB.prepare('SELECT 1 FROM shoyi_settings WHERE id=1').first()) return;
@@ -3914,6 +3928,7 @@ async function shoyiInit(env) {
   await env.DB.batch(SCHEMA.map((s) => env.DB.prepare(s)));
   for (const m of MIGRATIONS) { try { await env.DB.prepare(m).run(); } catch (e) { if (!/duplicate column/i.test(String(e.message))) throw e; } }
   await seed(env);
+  try { await env.DB.batch(SERVICES_SEED.map((s) => env.DB.prepare('INSERT OR IGNORE INTO shoyi_services(key,name,enabled) VALUES(?,?,?)').bind(s[0], s[1], s[2]))); } catch (e) { console.error('service seed', e); }   // services added later appear on existing installs too
   ready = true;
 }
 
@@ -3923,7 +3938,8 @@ async function services(env) {
   const smsOn = Number(env.SMS_PRICE_PER_UNIT) > 0;
   return rows.map((s) => {
     let on = !!s.enabled;
-    if (on && ['data', 'airtime', 'cable', 'electricity', 'exam', 'data-card', 'airtime-card'].includes(s.key)) on = providerReady(env, s.key);   // provider switched ON in Admin -> Providers and has a key
+    if (on && ['data', 'airtime', 'cable', 'electricity', 'exam', 'data-card', 'airtime-card', 'betting'].includes(s.key)) on = providerReady(env, s.key);
+    if (on && s.key === 'betting') on = bettingList(env).length > 0;   // provider switched ON in Admin -> Providers and has a key
     if (on && s.key === 'a2c') on = a2cOn(env);
     if (on && s.key === 'electricity') on = C.ELECTRICITY_DISCOS.some((d) => discoAvailable(env, d.code));
     if (on && s.key === 'data') on = getDataPlans(env, false).length > 0;
@@ -4682,11 +4698,14 @@ const SETTINGS = {
   provider_exam:        { env: 'PROVIDER_EXAM',        type: 'text', group: 'Providers', label: 'Exam PIN provider', def: '', allowEmpty: true, maxLen: 20, pattern: /^(legitdataway|easyaccess)?$/ },
 };
 // Profit per service (customer price = provider cost in catalog.js + this profit). Empty = the default shown in the hint.
-const PROFIT_SVCS = [['data', 'Data'], ['airtime', 'Airtime (extra on top of the amount)'], ['cable', 'Cable TV'], ['electricity', 'Electricity (service fee on the amount)'], ['exam', 'Exam PIN (per PIN)'], ['data_card', 'Data Card (per card)'], ['recharge_card', 'Recharge Card (per card)']];
+const PROFIT_SVCS = [['data', 'Data'], ['airtime', 'Airtime (extra on top of the amount)'], ['cable', 'Cable TV'], ['electricity', 'Electricity (service fee on the amount)'], ['exam', 'Exam PIN (per PIN)'], ['data_card', 'Data Card (per card)'], ['recharge_card', 'Recharge Card (per card)'], ['betting', 'Betting (fee on the amount; at least ₦40)']];
 for (const [k, label] of PROFIT_SVCS) {
   SETTINGS['profit_' + k + '_percent'] = { env: 'PROFIT_' + k.toUpperCase() + '_PERCENT', type: 'number', group: 'Profit', label: label + ' — profit (%)', def: '', min: 0, max: 500, allowEmpty: true, hint: 'Empty = ' + (PROFIT_DEFAULTS[k] ?? 0) + '%' };
   SETTINGS['profit_' + k + '_fixed'] = { env: 'PROFIT_' + k.toUpperCase() + '_FIXED', type: 'number', group: 'Profit', label: label + ' — profit (₦ fixed)', def: '', min: 0, max: 1000000, allowEmpty: true, hint: 'Empty = ₦0' };
 }
+SETTINGS.betting_off = { env: 'BETTING_OFF', type: 'text', group: 'Betting', label: 'Betting companies switched off', def: '', allowEmpty: true, maxLen: 400, hint: 'Names separated by commas, for example nairabet, cloudbet. Empty = all are sold' };
+SETTINGS.betting_codes = { env: 'BETTING_CODES', type: 'text', group: 'Betting', label: 'Correct a VendPower betting code', def: '', allowEmpty: true, maxLen: 600, hint: 'Only if a company fails. Format name=CODE, separated by commas, for example sportybet=SPORTYBET' };
+SETTINGS.betting_cost_fee = { env: 'BETTING_COST_FEE', type: 'number', group: 'Betting', label: 'VendPower fee per betting top-up (₦)', def: '30', min: 0, max: 1000, hint: 'Used only to estimate your profit. The real cost is read from VendPower after each top-up' };
 const authSecretOk = (env) => String(env.AUTH_SECRET || '').length >= 32;
 async function settingsKey(env) { return crypto.subtle.importKey('raw', await crypto.subtle.digest('SHA-256', enc('settings-v1:' + env.AUTH_SECRET)), 'AES-GCM', false, ['encrypt', 'decrypt']); }
 async function encryptSetting(env, text) {
@@ -4912,6 +4931,35 @@ async function themeImg(env, key) {
   if (!r) return new Response('Not found', { status: 404 });
   return new Response(unb64(r.b64), { headers: { 'content-type': r.mime, 'cache-control': 'public, max-age=86400', 'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'none'" } });
 }
+
+/* ---------- Home layout: which service tiles show on the home page, in what order, how many columns ---------- */
+const HOME_KEYS = [['data', 'Data Bundle'], ['airtime', 'Airtime'], ['a2c', 'Airtime to Cash'], ['electricity', 'Electricity'], ['cable', 'Cable TV'], ['betting', 'Betting'], ['exam', 'Exam PIN'], ['airtime-card', 'Recharge Card'], ['data-card', 'Data Card'], ['bulksms', 'Bulk SMS'], ['exchange', 'Exchange'], ['referral', 'Refer & Earn'], ['transactions', 'Transactions']];
+const HOME_DEFAULT = { order: HOME_KEYS.map((k) => k[0]), hidden: [], cols: 3, show: 0 };
+async function homeLayout(env) {
+  try {
+    const r = await env.DB.prepare('SELECT data FROM home_layout WHERE id=1').first(); if (!r) return HOME_DEFAULT;
+    const d = JSON.parse(r.data), known = HOME_KEYS.map((k) => k[0]);
+    const order = (Array.isArray(d.order) ? d.order : []).filter((k) => known.includes(k)); known.forEach((k) => { if (!order.includes(k)) order.push(k); });
+    return { order, hidden: (Array.isArray(d.hidden) ? d.hidden : []).filter((k) => known.includes(k)), cols: d.cols === 4 ? 4 : 3, show: Math.max(0, Math.min(24, Number(d.show) || 0)) };
+  } catch { return HOME_DEFAULT; }
+}
+FUNCTIONS['admin-home'] = async (x, env, user) => {
+  if (!user.is_admin) return fail('Admin permission required.', 403);
+  const a = String(x.action || 'get');
+  if (a === 'get') return json({ layout: await homeLayout(env), keys: HOME_KEYS.map(([key, name]) => ({ key, name })) });
+  if (a === 'reset') { await env.DB.prepare('DELETE FROM home_layout WHERE id=1').run(); return json({ ok: true, layout: HOME_DEFAULT }); }
+  if (a === 'save') {
+    const known = HOME_KEYS.map((k) => k[0]), order = [...new Set((Array.isArray(x.order) ? x.order : []).map(String))].filter((k) => known.includes(k)); known.forEach((k) => { if (!order.includes(k)) order.push(k); });
+    const hidden = [...new Set((Array.isArray(x.hidden) ? x.hidden : []).map(String))].filter((k) => known.includes(k));
+    if (hidden.length >= known.length) return fail('Leave at least one service on the home page.');
+    const cols = Number(x.cols) === 4 ? 4 : 3, show = Math.max(0, Math.min(24, Math.floor(Number(x.show) || 0)));
+    await env.DB.prepare("INSERT INTO home_layout(id,data,updated_at) VALUES(1,?,CURRENT_TIMESTAMP) ON CONFLICT(id) DO UPDATE SET data=excluded.data, updated_at=CURRENT_TIMESTAMP").bind(JSON.stringify({ order, hidden, cols, show })).run();
+    await env.DB.prepare('INSERT INTO admin_log(id,admin_id,action,target_id,detail) VALUES(?,?,?,?,?)').bind(uid(), user.id, 'home_layout', '1', `cols ${cols}, show ${show}, hidden ${hidden.join(',') || 'none'}`.slice(0, 200)).run().catch(() => {});
+    return json({ ok: true, layout: await homeLayout(env) });
+  }
+  return fail('Unknown action.');
+};
+
 FUNCTIONS['admin-themes'] = async (x, env, user) => {
   if (!user.is_admin) return fail('Admin permission required.', 403);
   const a = String(x.action || ''), today = thToday(), log = (act, id, d) => env.DB.prepare('INSERT INTO admin_log(id,admin_id,action,target_id,detail) VALUES(?,?,?,?,?)').bind(uid(), user.id, act, id || null, d ? String(d).slice(0, 200) : null);

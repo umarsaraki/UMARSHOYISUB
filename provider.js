@@ -31,12 +31,14 @@ async function lgw(env, method, path, body) {
 
 /* ------------------------------------------------------------ providers (Admin -> Providers) */
 // Each service is sold by ONE provider, chosen in Admin -> Providers. Airtime, cards and bulk SMS always use Legitdataway.
-export const ROUTABLE = ['data', 'cable', 'electricity', 'exam'];
-export const VP_KINDS = ['cable', 'electricity'];   // VendPower is offered for these two
+export const ROUTABLE = ['data', 'cable', 'electricity', 'exam', 'airtime'];
+export const VP_KINDS = ['cable', 'electricity', 'airtime'];   // VendPower is offered for these
+const EA_KINDS = ['data', 'cable', 'electricity', 'exam'];   // EasyAccess has no airtime
 export function providerFor(env, kind) {
+  if (kind === 'betting') return 'vendpower';   // betting is sold only through VendPower
   if (!ROUTABLE.includes(kind)) return 'legitdataway';
   const v = String((env && env['PROVIDER_' + kind.toUpperCase()]) || '');
-  if (v === 'easyaccess') return 'easyaccess';
+  if (v === 'easyaccess' && EA_KINDS.includes(kind)) return 'easyaccess';
   if (v === 'vendpower' && VP_KINDS.includes(kind)) return 'vendpower';
   return 'legitdataway';
 }
@@ -87,7 +89,7 @@ function eaDataBase(env) {
 
 /* ------------------------------------------------------------ prices & profit */
 // Profit settings (Admin Panel -> Settings -> Profit). Empty = the default below.
-export const PROFIT_DEFAULTS = { data: 12, airtime: 0, cable: 12, electricity: 10, exam: 5, data_card: 5, recharge_card: 0 };
+export const PROFIT_DEFAULTS = { betting: 2, data: 12, airtime: 0, cable: 12, electricity: 10, exam: 5, data_card: 5, recharge_card: 0 };
 const num = (v) => { if (v === undefined || v === null || v === '') return null; const n = Number(v); return Number.isFinite(n) && n >= 0 ? n : null; };
 export function profitCfg(env, svc) {
   const K = svc.toUpperCase();
@@ -101,6 +103,23 @@ const r2 = (n) => Math.round(n * 100) / 100;
 export function priceOf(env, svc, cost) { const { pct, fixed } = profitCfg(env, svc); return Math.ceil(r2(Number(cost) * (100 + pct) / 100 + fixed)); }
 // Service fee added on top of an amount the customer chooses (airtime, electricity).
 export function feeOf(env, svc, amount) { const { pct, fixed } = profitCfg(env, svc); return Math.ceil(r2(Number(amount) * pct / 100 + fixed)); }
+
+
+/* ------------------------------------------------------------ betting (VendPower /betting/fund) */
+// The codes are what VendPower's list shows (biller code without the "vp-" prefix, upper case). VendPower's own live list is used when it can be read;
+// a code can be corrected in Admin -> Settings -> Betting ("KEY=CODE" lines). Test each one with a small amount first.
+const BET_SEED = [['betcorrect','Betcorrect',100,200000],['betpawa','BetPawa',100,1000000],['msport','MSport',100,1000000],['cloudbet','Cloudbet',500,200000],['merrybet','MerryBet',100,1000000],['supabet','SupaBet',100,1000000],['livescorebet','LiveScoreBet',100,20000000],['betland','Betland',100,200000],['betgr8','Betgr8',100,20000000],['ilotbet','iLOTbet',100,19999999],['betbaba','Betbaba',100,20000000],['sportybet','SportyBet',100,20000000],['easywin','Easywin',100,200000],['accessbet','Accessbet',100,200000],['surebet247','Surebet247',100,200000],['wgbonline','WGB Online',100,200000],['wajegame','Wajegame',100,200000],['betwinner','Betwinner',100,200000],['1xbet','1XBET',100,200000],['bangbet','Bangbet',100,200000],['paripesa','Paripesa',100,200000],['betking','BetKing',100,200000],['bet9ja','Bet9ja',100,200000],['betway','Betway',100,200000],['naijabet','NaijaBet',100,200000],['nairabet','Nairabet',100,100000]];
+const BET_CODE = { sportybet: 'SPORTY-BET', wgbonline: 'WGB-ON', livescorebet: 'LIESCOREBET', betwinner: 'BETWIN' };   // the biller codes in VendPower's table that are not just the name
+export const BETTING_MIN_FEE = 40;
+export function bettingCodes(env) {
+  const o = {}; String(env.BETTING_CODES || '').split(/\r?\n|,/).forEach((l) => { const m = l.split('='); if (m.length === 2 && /^[a-z0-9]+$/i.test(m[0].trim()) && /^[A-Za-z0-9_-]{2,30}$/.test(m[1].trim())) o[m[0].trim().toLowerCase()] = m[1].trim(); });
+  return o;
+}
+export function bettingList(env) {
+  const off = String(env.BETTING_OFF || '').toLowerCase().split(/[\s,]+/).filter(Boolean), ov = bettingCodes(env);
+  return BET_SEED.filter(([k]) => !off.includes(k)).map(([k, name, min, max]) => ({ key: k, name, min, max, code: ov[k] || BET_CODE[k] || k.toUpperCase() }));
+}
+export function bettingFee(env, amount) { return Math.max(BETTING_MIN_FEE, feeOf(env, 'betting', amount)); }
 
 /* ------------------------------------------------------------ catalog views (cost never leaves the server) */
 /* ---- Price book: prices you edit in Admin -> Legitdataway. They sit ON TOP of catalog.js (stored in the database, loaded into env.__PB by the worker).
@@ -369,6 +388,10 @@ async function runVendpower(env, kind, p) {
     const res = interpretVP(await vp(env, 'POST', '/cable/purchase', { biller_code: biller, plan_id: String(p.planCode).replace(/^vp/, ''), customer_id: p.smartcard, ...(p.customerPhone ? { customer_phone: p.customerPhone } : {}), idempotency_key: key }));
     delete res.data; return res;
   }
+  if (kind === 'betting') {
+    const res = interpretVP(await vp(env, 'POST', '/betting/fund', { betting_code: String(p.bettingCode), customer_id: String(p.customerId), amount: Math.round(Number(p.amount)), idempotency_key: key }));
+    delete res.data; return res;
+  }
   if (kind === 'electricity') {
     const d = vpDisco(env, p.discoCode, p.meterType);
     if (!d) return { ok: false, definite: true, error: 'This electricity company is not available right now. Your wallet was refunded.' };
@@ -376,6 +399,20 @@ async function runVendpower(env, kind, p) {
     if (v.status !== 200 || !(v.json.data && v.json.data.customer_name)) return { ok: false, definite: true, error: 'We could not verify this meter number. Your wallet was refunded. Please check it and try again.' };
     const res = interpretVP(await vp(env, 'POST', '/electricity/purchase', { disco_code: d.disco_code, meter_type: d.vend_type, meter_number: p.meterNumber, amount: Math.round(Number(p.amount)), customer_phone: p.customerPhone || localPhone(p.phone || '') || '', idempotency_key: key }));
     if (res.ok && !res.token) { console.error('VendPower: electricity token missing in a successful reply', key); res.ref = res.ref || 'Token was not returned. Contact support.'; }
+    delete res.data; return res;
+  }
+  if (kind === 'airtime') {
+    const net = String(p.network || '').toLowerCase(), amount = Math.round(Number(p.amount));
+    let biller = net.toUpperCase();   // the code in VendPower's own example is the network name (MTN); the real list is checked when it can be read
+    try {
+      const b = await vp(env, 'GET', '/airtime/billers');
+      const rows = b.status === 200 && Array.isArray(b.json.data) ? b.json.data : [];
+      const alias = { '9mobile': ['9mobile', 'etisalat'], glo: ['glo', 'globacom'], airtel: ['airtel'], mtn: ['mtn'] }[net] || [net];
+      const hit = rows.find((r) => alias.includes(String(r.code || '').toLowerCase())) || rows.find((r) => alias.some((a) => String(r.name || '').toLowerCase().includes(a)));
+      if (rows.length && !hit) return { ok: false, definite: true, error: `${net.toUpperCase()} airtime is not available right now. Your wallet was refunded.` };
+      if (hit && hit.code) biller = String(hit.code);
+    } catch (e) { /* keep the default code */ }
+    const res = interpretVP(await vp(env, 'POST', '/airtime/purchase', { biller_code: biller, phone: localPhone(p.phone), amount, idempotency_key: key }));
     delete res.data; return res;
   }
   return NOT_AVAILABLE;

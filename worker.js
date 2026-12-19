@@ -795,6 +795,7 @@ async function reconcilePending(env) {
   for (const t of rows) { try { await reconcileTx(env, t); } catch (e) { console.error('reconcile failed', t.id, e); } }
   await a2cReconcile(env).catch((e) => console.error('a2c reconcile failed', e));
   await pvWithdrawReconcile(env).catch((e) => console.error('pv withdraw reconcile failed', e));
+  await vpWithdrawReconcile(env).catch((e) => console.error('vp withdraw reconcile failed', e));
 }
 
 const PENDING_MSG = 'Your request is being processed. Check Transaction History for the result. Please do not pay again.';
@@ -1015,7 +1016,7 @@ const FUNCTIONS = {
 let bankCache = null;
 // Flutterwave tells us how a bank transfer ended. References that start with UMSW- are customer withdrawals.
 async function settleTransfer(env, reference, status) {
-  if (!/^UMS[WP]-/.test(String(reference))) return;
+  if (!/^UMS[WPV]-/.test(String(reference))) return;
   const wd = await env.DB.prepare('SELECT id,user_id,net FROM withdrawals WHERE reference=?').bind(reference).first();
   if (!wd) return;
   if (status === 'SUCCESSFUL') {
@@ -1184,6 +1185,8 @@ function wdFee(env, wallet, amount) {
   const flat = has(k[0]) ? Number(env[k[0]]) : cfgNum(env, 'WITHDRAW_FEE_FLAT', 0), pct = has(k[1]) ? Number(env[k[1]]) : 0;
   return money(Math.max(0, (Number.isFinite(flat) ? flat : 0) + (amount * (Number.isFinite(pct) ? pct : 0)) / 100));
 }
+// Referral link. With the app's own address it is  https://app/r/CODE.  When a separate short address is set in Settings -> App (for example a free  https://name.pages.dev  that forwards to the app) it is  https://short-address/CODE.
+const refLink = (env, req, code) => { const u = String(env.APP_URL || '').trim().replace(/\/+$/, ''); return /^https:\/\/[^\s]+$/.test(u) ? `${u}/${code}` : `${new URL(req.url).origin}/r/${code}`; };
 const appBase = (env, req) => { const u = String(env.APP_URL || '').trim().replace(/\/+$/, ''); return /^https:\/\/[^\s]+$/.test(u) ? u : new URL(req.url).origin; };
 
 const NOTIF_KEYS = ['transaction', 'funding', 'withdrawal', 'service', 'security', 'support', 'promo'];
@@ -1798,7 +1801,7 @@ FUNCTIONS['admin-providers'] = async (x, env, user, req) => {
         { id: 'vendpower', name: 'VendPower', token_set: providerToken(env, 'vendpower'), enabled: providerOn(env, 'vendpower'), sandbox: String(env.VENDPOWER_API_KEY || '').startsWith('vp_sandbox_'), supports: ['cable', 'electricity', 'airtime-to-cash'] },
       ],
       telegram: { token_set: !!env.TELEGRAM_BOT_TOKEN, channel: String(env.TELEGRAM_CHANNEL || ''), channel_link: String(env.TELEGRAM_CHANNEL_LINK || '') },
-      withdraw: { provider: wdProvider(env), manual: wdProvider(env) === 'manual', pv_ready: !!(env.PV_API_KEY && env.PV_API_SECRET), flw_ready: !!env.FLW_SECRET_KEY, pv_live: pvCfg(env).live },
+      withdraw: { provider: wdProvider(env), manual: wdProvider(env) === 'manual', vp_ready: !!env.VENDPOWER_API_KEY, vp_wallet: vpWdWallet(env), vp_secret_set: String(env.VENDPOWER_WEBHOOK_SECRET || '').length >= 8, vp_webhook: origin + '/api/webhook/vendpower', pv_ready: !!(env.PV_API_KEY && env.PV_API_SECRET), flw_ready: !!env.FLW_SECRET_KEY, pv_live: pvCfg(env).live },
       routes: Object.fromEntries(['data', 'cable', 'electricity', 'exam', 'airtime'].map((k) => [k, providerFor(env, k)])),
       ready: Object.fromEntries(['data', 'cable', 'electricity', 'exam', 'airtime', 'data-card', 'airtime-card'].map((k) => [k, providerReady(env, k)])),
       ea_plans: Object.fromEntries([...Object.keys(EA_PRODUCTS), ...EA_OTHER, ...VP_PRODUCTS].map((p) => [p, { count: cnt[p] || 0, updated: last[p] || null }])),
@@ -1831,6 +1834,16 @@ FUNCTIONS['admin-providers'] = async (x, env, user, req) => {
       if (r.status === 200 && r.j.data) return json({ ok: true, balance: Number(r.j.data.available_balance) || 0, live: pvCfg(env).live });
       return fail(r.status === 401 || r.status === 403 ? 'PayVessel did not accept the key, secret, or this server address (' + r.status + ').' : 'PayVessel did not answer correctly (' + r.status + ').');
     } catch (e) { console.error('pv wd test', e); return fail('Could not reach PayVessel. Try again.', 503); }
+  }
+  if (act === 'wd_vp_test') {
+    if (!env.VENDPOWER_API_KEY) return fail('Save the VendPower key first.');
+    try {
+      const r = await vp(env, 'GET', VPB + '/status');
+      if (r.status === 401 || r.status === 403) return fail('VendPower did not accept the key, or bank transfer is not enabled for it (' + r.status + ').');
+      const d = (r.json && r.json.data) || {};
+      if (r.status !== 200) return fail('VendPower did not answer correctly (' + r.status + ').');
+      return json({ ok: true, can_use: d.can_use !== false && d.enabled !== false && d.available_for_api !== false, can_main: d.can_use_main !== false, can_a2c: d.can_use_a2c !== false, reason: d.unavailable_reason || null, fee_under5k: d.fee_bands && d.fee_bands.under_5k, fee_5k: d.fee_bands && d.fee_bands.from_5k, stamp: d.stamp_duty_enabled ? d.stamp_duty_amount : 0, stamp_from: d.stamp_duty_threshold });
+    } catch (e) { console.error('vp wd test', e); return fail('Could not reach VendPower. Try again.', 503); }
   }
   if (act === 'vp_test') {
     if (!env.VENDPOWER_API_KEY) return fail('Save the VendPower key first.');
@@ -1984,7 +1997,7 @@ FUNCTIONS['agent-panel'] = async (x, env, user, req) => {
   const hist = (await db.prepare("SELECT c.tx_id,c.svc,c.base,c.pct,c.amount,c.created_at,t.label FROM agent_cashback c LEFT JOIN transactions t ON t.id=c.tx_id WHERE c.user_id=? ORDER BY c.created_at DESC LIMIT 30").bind(user.id).all()).results;
   const cust = (await db.prepare(`SELECT p.full_name,p.username,p.created_at, (SELECT COUNT(*) FROM transactions t WHERE t.user_id=p.id AND t.direction='out' AND t.status='successful' AND ${SVC}) n, (SELECT COALESCE(SUM(amount),0) FROM transactions t WHERE t.user_id=p.id AND t.direction='out' AND t.status='successful' AND ${SVC}) s FROM referrals r JOIN profiles p ON p.id=r.referee_id WHERE r.referrer_id=? ORDER BY p.created_at DESC LIMIT 100`).bind(user.id).all()).results;
   const rate = (k) => { const v = Number(env[k]); return Number.isFinite(v) && v > 0 ? v : 0; };
-  return json({ code: p?.referral_code || '', link: p?.referral_code ? `${appBase(env, req)}/r/${p.referral_code}` : '',
+  return json({ code: p?.referral_code || '', link: p?.referral_code ? refLink(env, req, p.referral_code) : '',
     purchases: { count: tot.n, total: money(tot.s) }, cashback: { total: money(cb.s), count: cb.n, month: money(cb.m) },
     rates: { data: rate('AGENT_CB_DATA'), airtime: rate('AGENT_CB_AIRTIME'), cable: rate('AGENT_CB_CABLE'), electricity: rate('AGENT_CB_ELECTRICITY'), exam: rate('AGENT_CB_EXAM') },
     history: hist.map((h) => ({ id: h.tx_id, svc: h.svc, label: h.label || h.svc, base: money(h.base), pct: h.pct, amount: money(h.amount), at: h.created_at })),
@@ -2693,9 +2706,9 @@ async function wdQuote(env, user, x) {
 /* Bank withdrawals are paid either by Flutterwave (default) or by PayVessel's wallet transfer (chosen in Admin -> Providers).
    PayVessel pays out of YOUR PayVessel wallet balance, so keep it funded. Its bank codes are not the same as Flutterwave's, so the bank is matched by NAME,
    and the account is re-checked with PayVessel before any money is sent. Nothing is sent when the bank or the name does not match. */
-const wdProvider = (env) => { const v = String(env.WITHDRAW_PROVIDER || ''); return v === 'payvessel' ? 'payvessel' : v === 'manual' ? 'manual' : 'flutterwave'; };
+const wdProvider = (env) => { const v = String(env.WITHDRAW_PROVIDER || ''); return v === 'payvessel' ? 'payvessel' : v === 'vendpower' ? 'vendpower' : v === 'manual' ? 'manual' : 'flutterwave'; };
 // 'manual': no provider is called. The request waits as pending; the admin sends the money by hand and then confirms it (Admin -> Withdrawals).
-const wdReady = (env) => (wdProvider(env) === 'manual' ? true : wdProvider(env) === 'payvessel' ? !!(env.PV_API_KEY && env.PV_API_SECRET) : !!env.FLW_SECRET_KEY);
+const wdReady = (env) => (wdProvider(env) === 'manual' ? true : wdProvider(env) === 'vendpower' ? !!env.VENDPOWER_API_KEY : wdProvider(env) === 'payvessel' ? !!(env.PV_API_KEY && env.PV_API_SECRET) : !!env.FLW_SECRET_KEY);
 async function pvWallet(env, method, path, payload) {
   const r = await fetch(pvBase(pvCfg(env)) + '/pms/api/external/request/wallet' + path, { method, headers: { 'api-key': env.PV_API_KEY, 'api-secret': env.PV_API_SECRET, 'content-type': 'application/json' }, body: payload ? JSON.stringify(payload) : undefined });
   const j = await r.json().catch(() => ({}));
@@ -2754,6 +2767,95 @@ async function pvWithdrawReconcile(env) {
     } catch (e) { console.error('pv withdraw reconcile failed', t.id, e); }
   }
 }
+
+/* ---- VendPower bank transfer (chosen in Admin -> Providers). VendPower pays out of YOUR VendPower wallet (main wallet by default) and charges
+   its own fee (NGN 50 under 5k, 100 from 5k) plus NGN 50 stamp duty from NGN 10,000. That cost is recorded on the withdrawal; what the customer pays is unchanged.
+   Bank codes differ from Flutterwave's, so the bank is matched by NAME. The account is re-verified with VendPower and its verified name is the one sent. ---- */
+const VPB = '/airtime-to-cash/bank-transfer';
+const vpWdWallet = (env) => (env.VENDPOWER_WD_WALLET === 'airtime_to_cash_wallet' ? 'airtime_to_cash_wallet' : 'main_wallet');
+let vpBankCache = { at: 0, key: '', rows: [] };
+async function vpBankCode(env, bank) {
+  if (Date.now() - vpBankCache.at > 3600000 || vpBankCache.key !== env.VENDPOWER_API_KEY || !vpBankCache.rows.length) {
+    const r = await vp(env, 'GET', VPB + '/banks');
+    const rows = r.status === 200 && r.json && r.json.data && Array.isArray(r.json.data.banks) ? r.json.data.banks : [];
+    vpBankCache = { at: Date.now(), key: env.VENDPOWER_API_KEY, rows };
+  }
+  const want = bankKey(bank.bank_name), hit = want ? vpBankCache.rows.filter((b) => bankKey(b.bank_name) === want) : [];
+  return hit.length === 1 ? String(hit[0].bank_code) : null;
+}
+async function vpWdNote(env, id, d) {   // keep VendPower's real charges on the withdrawal so Admin profit is exact
+  if (!d) return;
+  const fee = Number(d.fee), stamp = Number(d.stamp_duty), tot = Number(d.total_debit);
+  if (!Number.isFinite(fee) && !d.reference) return;
+  try { await env.DB.prepare("UPDATE transactions SET metadata=json_set(COALESCE(metadata,'{}'),'$.vp_ref',COALESCE(?,json_extract(metadata,'$.vp_ref')),'$.vp_fee',?,'$.vp_stamp',?,'$.vp_total',?,'$.cost',?) WHERE id=?")
+    .bind(d.reference ? String(d.reference).slice(0, 80) : null, Number.isFinite(fee) ? fee : null, Number.isFinite(stamp) ? stamp : null, Number.isFinite(tot) ? tot : null, Number.isFinite(fee) ? fee + (Number.isFinite(stamp) ? stamp : 0) : null, id).run(); }
+  catch (e) { console.error('vp wd note failed', e); }
+}
+async function vpWithdraw(env, id, reference, q, bank) {
+  const back = async (why, msg) => { await reverseWithdrawal(env, id, why); return fail(msg + ' Your money was returned to your wallet.', 502); };
+  const pend = (m) => json({ data: { id, status: 'pending', message: m || 'Your withdrawal is being processed. Check your history for the result.' } });
+  if (!(Number(q.net) >= 100)) return await back('Amount below the payout minimum', 'The amount is too small to send to a bank.');
+  let code, nm;   // nothing has been sent yet in these steps, so any failure is a safe refund
+  try {
+    code = await vpBankCode(env, bank);
+    if (!code) { await logError(env, { code: 'vp_wd_bank', service: 'vendpower', txRef: id, detail: 'bank not matched: ' + String(bank.bank_name).slice(0, 60) }); return await back('Bank not supported for this payout', 'This bank is not available for withdrawal right now.'); }
+    const v = await vp(env, 'POST', VPB + '/verify-account', { bank_code: code, account_number: bank.account_number });
+    const d = (v.json && v.json.data) || {};
+    nm = d.account_name;
+    if (v.status !== 200 || d.valid === false || !nm || !nameOverlap(nm, bank.account_name)) { await logError(env, { code: 'vp_wd_validate', service: 'vendpower', txRef: id, status: v.status, detail: String(v.json && v.json.message || '').slice(0, 160) }); return await back('Account could not be verified', 'We could not verify this bank account for withdrawal.'); }
+  } catch (e) { console.error('vp payout prep', e); return await back('Payout service unreachable', 'We could not reach the payment service.'); }
+  let r;
+  try { r = await vp(env, 'POST', VPB + '/transfer', { amount: Number(q.net), bank_code: code, account_number: bank.account_number, account_name: nm, wallet_source: vpWdWallet(env), remark: String(env.APP_NAME || 'Withdrawal').slice(0, 40), idempotency_key: reference }); }
+  catch (e) { console.error('vp transfer network', e); return pend(); }   // may have gone through: stays pending, settled by asking VendPower
+  const j = r.json || {}, tt = (j.data && j.data.transfer_transaction) || {}, st = String(tt.status || '').toLowerCase(), meta = tt.metadata || {}, fq = (j.data && j.data.fee_quote) || {};
+  const note = { reference: tt.reference || null, fee: meta.fee != null ? meta.fee : fq.fee, stamp_duty: meta.stamp_duty != null ? meta.stamp_duty : fq.stamp_duty, total_debit: meta.total_debit != null ? meta.total_debit : fq.total };
+  if (r.status === 200 && j.success !== false && (st === 'success' || st === 'processing' || st === 'pending')) {
+    await vpWdNote(env, id, note);
+    if (st === 'success') { await settleTransfer(env, reference, 'SUCCESSFUL'); return json({ data: { id, status: 'successful', message: 'Your withdrawal was sent.' } }); }
+    await env.DB.prepare("UPDATE withdrawals SET status='processing', updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending'").bind(id).run();
+    return json({ data: { id, status: 'processing', message: 'Your withdrawal is on its way.' } });
+  }
+  if (st === 'failed' || st === 'refunded' || [400, 401, 402, 403, 404, 422].includes(r.status)) {   // refused: VendPower took nothing
+    const low = /insufficient|balance|wallet/i.test(String(j.message || '') + String(j.code || ''));
+    await logError(env, { code: low ? 'vp_wd_low_balance' : 'vp_wd_refused', service: 'vendpower', txRef: id, status: r.status, detail: String(j.message || '').replace(/\s+/g, ' ').slice(0, 200) });
+    return await back('The transfer was refused', 'The transfer could not be started.');
+  }
+  return pend();   // 409, 429, 5xx or anything unexpected: do not refund, we cannot know
+}
+async function vpWithdrawReconcile(env) {
+  if (!env.VENDPOWER_API_KEY) return;
+  const rows = (await env.DB.prepare("SELECT w.id,w.reference,t.metadata FROM withdrawals w JOIN transactions t ON t.id=w.id WHERE w.status IN ('pending','processing') AND w.reference LIKE 'UMSV-%' AND w.created_at < datetime('now','-60 seconds') ORDER BY w.created_at LIMIT 20").all()).results;
+  for (const t of rows) {
+    try {
+      let m = {}; try { m = JSON.parse(t.metadata || '{}') || {}; } catch {}
+      const s = await vpTxStatus(env, m.vp_ref || t.reference);
+      if (s.state === 'success') { await vpWdNote(env, t.id, s.data); await settleTransfer(env, t.reference, 'SUCCESSFUL'); }
+      else if (s.state === 'failed') await settleTransfer(env, t.reference, 'FAILED');
+      // 'pending' or 'missing': leave it. The admin can settle it from Admin -> Withdrawals.
+    } catch (e) { console.error('vp withdraw reconcile failed', t.id, e); }
+  }
+}
+// VendPower -> us. Set https://YOUR-DOMAIN/api/webhook/vendpower in the VendPower dashboard and save its signing secret in Admin -> Settings. Only bank payouts are handled here.
+async function vpWebhook(req, env) {
+  const secret = String(env.VENDPOWER_WEBHOOK_SECRET || '');
+  if (secret.length < 8) return fail('Webhook secret is not set.', 503);
+  const raw = await req.text();
+  const k = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const hex = [...new Uint8Array(await crypto.subtle.sign('HMAC', k, new TextEncoder().encode(raw)))].map((b) => b.toString(16).padStart(2, '0')).join('');
+  if (!safeEq(String(req.headers.get('X-VendPower-Signature') || '').toLowerCase(), hex)) { await logError(env, { code: 'vp_webhook_rejected', service: 'vendpower', detail: 'signature not accepted' }); return fail('Invalid signature.', 401); }
+  let evt; try { evt = JSON.parse(raw); } catch { return fail('Bad body.', 400); }
+  const tx = (evt && evt.transaction) || {};
+  if (tx.category !== 'a2c_bank_transfer') return json({ received: true });
+  try {
+    const ref = String(tx.reference || '').slice(0, 80);
+    const wd = ref ? await env.DB.prepare("SELECT w.id,w.reference,w.net FROM withdrawals w JOIN transactions t ON t.id=w.id WHERE w.reference LIKE 'UMSV-%' AND (w.reference=? OR json_extract(t.metadata,'$.vp_ref')=?)").bind(ref, ref).first() : null;
+    if (!wd) return fail('Not matched yet.', 503);   // may have arrived before our own record: VendPower retries, and the cron also settles it
+    if (tx.send_amount != null && Math.abs(Number(tx.send_amount) - Number(wd.net)) > 0.5) { await logError(env, { code: 'vp_webhook_amount', service: 'vendpower', txRef: wd.id, detail: 'amount mismatch' }); return json({ received: true }); }
+    if (evt.event === 'transaction.success') { await vpWdNote(env, wd.id, tx); await settleTransfer(env, wd.reference, 'SUCCESSFUL'); }
+    else if (evt.event === 'transaction.failed') await settleTransfer(env, wd.reference, 'FAILED');
+  } catch (e) { await logError(env, { code: 'vp_webhook_error', service: 'vendpower', detail: String(e?.message).slice(0, 200) }); return fail('Processing error', 500); }
+  return json({ received: true });
+}
 FUNCTIONS['withdraw-quote'] = async (x, env, user) => { const r = await wdQuote(env, user, x); return r.error ? fail(r.error) : json({ quote: r.q }); };
 FUNCTIONS['withdraw-create'] = async (x, env, user) => {
   const r = await wdQuote(env, user, x); if (r.error) return fail(r.error);
@@ -2777,8 +2879,8 @@ FUNCTIONS['withdraw-create'] = async (x, env, user) => {
   if (!bank) return fail('Choose one of your saved bank accounts.');
   if (!wdReady(env)) return fail('Withdrawals are not available yet.', 503);
   const pinErr = await verifyPin(env, user.id, x.pin); if (pinErr) return fail(pinErr);
-  const viaPv = wdProvider(env) === 'payvessel', viaManual = wdProvider(env) === 'manual';
-  const id = uid(), reference = (viaPv ? 'UMSP-' : viaManual ? 'UMSM-' : 'UMSW-') + id, col = WALLET_COL[q.wallet];
+  const viaPv = wdProvider(env) === 'payvessel', viaVp = wdProvider(env) === 'vendpower', viaManual = wdProvider(env) === 'manual';
+  const id = uid(), reference = (viaPv ? 'UMSP-' : viaVp ? 'UMSV-' : viaManual ? 'UMSM-' : 'UMSW-') + id, col = WALLET_COL[q.wallet];
   // One atomic step: take the money out of the wallet, create the withdrawal, the history line and the ledger line.
   // The wallet check inside the UPDATE stops two quick taps from withdrawing the same money twice.
   const b = await env.DB.batch([
@@ -2794,6 +2896,7 @@ FUNCTIONS['withdraw-create'] = async (x, env, user) => {
     return json({ data: { id, status: 'pending', message: 'Your withdrawal request was received. Please wait a few minutes while it is sent to your bank.' } });
   }
   if (viaPv) return pvWithdraw(env, id, reference, q, bank);
+  if (viaVp) return vpWithdraw(env, id, reference, q, bank);
   let t;
   try { t = await flw(env, 'POST', '/transfers', { account_bank: bank.bank_code, account_number: bank.account_number, amount: q.net, currency: 'NGN', reference, narration: (env.APP_NAME || 'Withdrawal').slice(0, 40), debit_currency: 'NGN' }); }
   catch (e) { console.error('transfer error', e); return json({ data: { id, status: 'pending', message: 'Your withdrawal is being processed. Check your history for the result.' } }); } // stays pending; the webhook or admin settles it
@@ -3395,7 +3498,7 @@ FUNCTIONS['referral-summary'] = async (x, env, user, req) => {
   const s = await env.DB.prepare("SELECT COALESCE(SUM(CASE WHEN status='earned' THEN reward_amount END),0) earned, COALESCE(SUM(status IN ('pending','review')),0) waiting, COALESCE(SUM(CASE WHEN status='earned' AND date(earned_at)=date('now') THEN reward_amount END),0) today FROM referrals WHERE referrer_id=?").bind(user.id).first();
   const rows = (await env.DB.prepare("SELECT r.status, r.reward_amount, r.created_at, p.full_name FROM referrals r JOIN profiles p ON p.id=r.referee_id WHERE r.referrer_id=? AND r.status IN ('pending','review','earned') ORDER BY r.created_at DESC LIMIT 100").bind(user.id).all()).results;
   const code = p?.referral_code || '';
-  return json({ enabled: !!rule.enabled, reward: rule.reward_type === 'fixed' ? rule.reward_value : 0, reward_type: rule.reward_type, reward_value: rule.reward_value, rule_text: refRuleText(rule), min_deposit: rule.min_deposit, terms: rule.terms, code, link: `${appBase(env, req)}/r/${code}`, total_earned: money(s.earned),
+  return json({ enabled: !!rule.enabled, reward: rule.reward_type === 'fixed' ? rule.reward_value : 0, reward_type: rule.reward_type, reward_value: rule.reward_value, rule_text: refRuleText(rule), min_deposit: rule.min_deposit, terms: rule.terms, code, link: refLink(env, req, code), total_earned: money(s.earned),
     pending: rule.reward_type === 'fixed' ? money(s.waiting * rule.reward_value) : 0, pending_count: s.waiting, today: money(s.today),
     items: rows.map((r) => ({ name: firstName(r.full_name), joined: r.created_at, status: r.status === 'earned' ? 'earned' : 'pending', reward: r.status === 'earned' ? r.reward_amount : (rule.reward_type === 'fixed' ? rule.reward_value : 0) })) });
 };
@@ -4656,7 +4759,7 @@ const SETTINGS = {
   withdraw_fee_ex_pct:  { env: 'WITHDRAW_FEE_EX_PCT',  type: 'number', group: 'Withdrawals', label: 'Exchange withdrawal: percent of the amount (%)', def: '', min: 0, max: 50, allowEmpty: true, hint: 'Added to the fixed fee. Empty = 0' },
   withdraw_tiers_atc:   { env: 'WITHDRAW_TIERS_ATC',   tiers: true, type: 'text', group: 'Withdrawals', label: 'Airtime-to-Cash withdrawal fee by amount', def: '', allowEmpty: true, maxLen: 300, pattern: /^\s*\d+-\d*:\d+(\.\d+)?(\s*,\s*\d+-\d*:\d+(\.\d+)?)*\s*$|^$/, hint: 'Format from-to:fee, separated by commas. Example: 100-4999:50,5000-19999:100,20000-:150 means ₦50 for ₦100 to ₦4,999, ₦100 for ₦5,000 to ₦19,999, ₦150 for ₦20,000 and above. Leave the "to" empty for no upper limit. An amount that matches no range uses the fixed fee + percent above. Empty = not used.' },
   withdraw_tiers_ex:    { env: 'WITHDRAW_TIERS_EX',    tiers: true, type: 'text', group: 'Withdrawals', label: 'Exchange withdrawal fee by amount', def: '', allowEmpty: true, maxLen: 300, pattern: /^\s*\d+-\d*:\d+(\.\d+)?(\s*,\s*\d+-\d*:\d+(\.\d+)?)*\s*$|^$/, hint: 'Same format as above, for the Exchange wallet. Empty = not used.' },
-  withdraw_provider:    { env: 'WITHDRAW_PROVIDER',    type: 'text', group: 'Withdrawals', label: 'Pay withdrawals with', def: 'flutterwave', allowEmpty: true, maxLen: 20, pattern: /^(flutterwave|payvessel|manual)?$/, hint: 'flutterwave, payvessel or manual. Easier to change in Admin → Providers.' },
+  withdraw_provider:    { env: 'WITHDRAW_PROVIDER',    type: 'text', group: 'Withdrawals', label: 'Pay withdrawals with', def: 'flutterwave', allowEmpty: true, maxLen: 20, pattern: /^(flutterwave|payvessel|vendpower|manual)?$/, hint: 'flutterwave, payvessel, vendpower or manual. Easier to change in Admin → Providers.' },
   withdraw_min_amount:  { env: 'WITHDRAW_MIN_AMOUNT',  type: 'number', group: 'Withdrawals', label: 'Minimum withdrawal (naira)', def: '1000', min: 100, max: 10000000, hint: 'Default 1000' },
   app_url:              { env: 'APP_URL',              type: 'url',    group: 'App', label: 'Website address used in referral links', def: '', allowEmpty: true, hint: 'For example https://umarshoyi.com. Empty = this website' },
   service_notice_on:    { env: 'SERVICE_NOTICE_ON',    type: 'bool',   group: 'App', label: 'Show the "Service Update" card on Home', def: '1' },
@@ -4680,6 +4783,8 @@ const SETTINGS = {
   pv_api_secret:        { env: 'PV_API_SECRET',        type: 'secret', group: 'PayVessel', label: 'PayVessel secret key (starts with PVSECRET-)', minLen: 12 },
   legitdataway_token:   { env: 'LEGITDATAWAY_TOKEN',   type: 'secret', group: 'Keys', label: 'Legitdataway API token', minLen: 8 },
   vendpower_api_key:    { env: 'VENDPOWER_API_KEY',    type: 'secret', group: 'Keys', label: 'VendPower API key', minLen: 8 },
+  vendpower_webhook_secret: { env: 'VENDPOWER_WEBHOOK_SECRET', type: 'secret', group: 'Keys', label: 'VendPower webhook signing secret (for bank withdrawals)', minLen: 8 },
+  vendpower_wd_wallet:  { env: 'VENDPOWER_WD_WALLET',  type: 'text', group: 'Withdrawals', label: 'VendPower wallet that pays withdrawals', def: 'main_wallet', allowEmpty: true, maxLen: 30, pattern: /^(main_wallet|airtime_to_cash_wallet)?$/, hint: 'main_wallet or airtime_to_cash_wallet. Easier to change in Admin → Providers.' },
   telegram_bot_token:   { env: 'TELEGRAM_BOT_TOKEN',   type: 'secret', group: 'Keys', label: 'Telegram bot token (from BotFather)', minLen: 20 },
   telegram_channel:     { env: 'TELEGRAM_CHANNEL',     type: 'text', group: 'Keys', label: 'Telegram channel customers must join', def: '', allowEmpty: true, maxLen: 40, pattern: /^(@[A-Za-z][A-Za-z0-9_]{4,31}|-100\d{5,20})?$/, hint: 'Example: @umarshoyisub. Leave empty to not require it. Set in Admin → Providers.' },
   telegram_channel_link: { env: 'TELEGRAM_CHANNEL_LINK', type: 'text', group: 'Keys', label: 'Telegram channel invite link', def: '', allowEmpty: true, maxLen: 80, pattern: /^(https:\/\/t\.me\/[A-Za-z0-9_+\/-]{3,70})?$/, hint: 'Only needed for a private channel. Example: https://t.me/+AbCdEf' },
@@ -5042,6 +5147,7 @@ async function route(req, env) {
   if (path === '/api/public-config' && method === 'GET') return json({ apk_url: String(env.APK_URL || '') });   // public: the Download-app button on the website
   if (path === '/api/webhook/flutterwave' && method === 'POST') return flutterwaveWebhook(req, env);
   if (path === '/api/webhook/payvessel' && method === 'POST') return pvWebhook(req, env);
+  if (path === '/api/webhook/vendpower' && method === 'POST') return vpWebhook(req, env);
   if (path === '/api/webhook/legitdataway' && method === 'POST') return lgwWebhook(req, env, url);
   if (path === '/api/webhook/easyaccess' && method === 'POST') return eaWebhook(req, env, url);
   if (path === '/api/webhook/telegram' && method === 'POST') return handleTelegram(req, env, tgHelpers(env, url.origin));
